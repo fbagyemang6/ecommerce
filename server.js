@@ -10,6 +10,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomBytes, scryptSync, timingSafeEqual } = require('node:crypto');
+const { promisify } = require('node:util');
 
 const ROOT = __dirname;
 const DATA_DIR = path.join(ROOT, 'data');
@@ -18,6 +19,7 @@ const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const SEED_FILE = path.join(DATA_DIR, 'products.json');
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_AGE = 60 * 60 * 24 * 7; // 7 days
+const MAX_PASSWORD_LEN = 256; // security: avoid scrypt DoS via long passwords
 const COUPONS = [
   { code: 'WELCOME20', type: 'percent', value: 20, minSubtotal: 100, label: '20% off orders over ¥100' },
   { code: 'SAVE10', type: 'fixed', value: 10, minSubtotal: 50, label: '¥10 off orders over ¥50' },
@@ -35,6 +37,30 @@ const DELIVERY = {
 };
 const LEGACY_ADMIN_EMAIL = 'admin@tmall.com';
 const ORDER_STATUSES = new Set(['Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled']);
+
+// Security: extra origins allowed to call the API cross-origin (comma-separated).
+// The page's own origin is always allowed; see isAllowedOrigin().
+const ALLOWED_ORIGINS = new Set((process.env.ORIGIN_WHITELIST || '').split(',').map((o) => o.trim()).filter(Boolean));
+
+// Resource caps — array bounds to prevent store growth DoS (S6)
+const MAX_VISUAL_SEARCHES = 500;
+const MAX_ORDERS = 200;
+const MAX_SEARCH_HISTORY_KEYS = 100;
+const MAX_CART_LINES = 50;
+const MAX_REVIEWS = 1000;
+const SEARCH_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+// Login throttling (S5). In memory only, so restarting the server clears every lock.
+// key -> { attempts, lockedUntil (ms timestamp, 0 = not locked), lastAttempt }
+const loginThrottle = new Map();
+const LOGIN_THROTTLE_FORGET_MS = 60 * 60 * 1000; // drop a key after 1h with no attempts
+
+// Global request concurrency limiter
+let concurrentRequests = 0;
+const MAX_CONCURRENT_REQUESTS = 1000;
+
+// Store indexes (performance: avoid O(n) find for common lookups, P5)
+const productsIndex = new Map();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -135,18 +161,94 @@ function configureAdmin(data) {
 }
 
 let store = loadStore();
+let saveDebounce = null;
+const SAVE_DEBOUNCE_MS = 1500;
 
 function saveStore() {
-  const temp = `${STORE_FILE}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(store, null, 2));
-  fs.renameSync(temp, STORE_FILE);
+  // Debounced async save to prevent write-amplification DoS
+  if (saveDebounce) {
+    clearTimeout(saveDebounce);
+  }
+  saveDebounce = setTimeout(() => {
+    try {
+      fs.writeFileSync(`${STORE_FILE}.tmp`, JSON.stringify(store, null, 2));
+      fs.renameSync(`${STORE_FILE}.tmp`, STORE_FILE);
+    } catch (err) {
+      console.error('Failed to save store:', err);
+    }
+  }, SAVE_DEBOUNCE_MS);
+  // Cap out: clearTimeout ensures single pending save
 }
+
+function forceSaveStore() {
+  if (saveDebounce) {
+    clearTimeout(saveDebounce);
+    saveDebounce = null;
+  }
+  try {
+    fs.writeFileSync(`${STORE_FILE}.tmp`, JSON.stringify(store, null, 2));
+    fs.renameSync(`${STORE_FILE}.tmp`, STORE_FILE);
+  } catch (err) {
+    console.error('Failed to force save store:', err);
+  }
+}
+
+// Build product index after load
+store.products.forEach((p) => productsIndex.set(p.id, p));
+
+/* Security: resource caps + TTL sweepers (S6) */
+
+function enforceResourceCaps() {
+  // Cap visual searches
+  if (store.visualSearches.length > MAX_VISUAL_SEARCHES) {
+    store.visualSearches = store.visualSearches.slice(0, MAX_VISUAL_SEARCHES);
+  }
+  // Cap orders
+  if (store.orders.length > MAX_ORDERS) {
+    store.orders = store.orders.slice(0, MAX_ORDERS);
+  }
+  // Delete old search history (TTL)
+  const now = Date.now();
+  const before = store.searchHistory;
+  store.searchHistory = Object.fromEntries(
+    Object.entries(store.searchHistory).filter(([, entries]) =>
+      entries.some((e) => now - new Date(e.createdAt).getTime() < SEARCH_HISTORY_TTL_MS)
+    )
+  );
+  // Delete old search history entries (TTL)
+  if (Object.keys(store.searchHistory).length > MAX_SEARCH_HISTORY_KEYS) {
+    store.searchHistory = Object.fromEntries(
+      Object.entries(store.searchHistory).sort((a, b) => b[1][0].createdAt.localeCompare(a[1][0].createdAt)).slice(0, MAX_SEARCH_HISTORY_KEYS)
+    );
+  }
+}
+
+// Run caps sweeper every minute
+setInterval(() => {
+  const wasCapped = (arr, max) => arr.length > max;
+  if (wasCapped(store.visualSearches, MAX_VISUAL_SEARCHES) ||
+      wasCapped(store.orders, MAX_ORDERS) ||
+      store.searchHistory && Object.keys(store.searchHistory).length > MAX_SEARCH_HISTORY_KEYS) {
+    enforceResourceCaps();
+    forceSaveStore();
+  }
+  // Forget login counters that are unlocked and have been quiet for a while
+  const now = Date.now();
+  for (const [key, entry] of loginThrottle) {
+    if (entry.lockedUntil <= now && now - entry.lastAttempt > LOGIN_THROTTLE_FORGET_MS) loginThrottle.delete(key);
+  }
+}, 60_000);
 
 /* ---------- http + auth helpers ---------- */
 
 function json(res, status, payload, headers = {}) {
+  // Security: set all security headers BEFORE writeHead (headersSent would be true otherwise)
+  securityHeaders(res);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
     ...headers,
   });
   res.end(JSON.stringify(payload));
@@ -165,16 +267,53 @@ function parseCookies(header) {
   }));
 }
 
+function sanitizeProductField(value, max = 300) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;').slice(0, max);
+}
+
+function securityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // No 'strict-dynamic' here: without a nonce it makes browsers ignore 'self' and block js/script.js.
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests");
+  const origin = res.getHeader('Access-Control-Allow-Origin');
+  if (origin !== '*' && typeof origin === 'string') res.setHeader('Vary', 'Origin');
+}
+
 function context(req, res) {
   const cookies = parseCookies(req.headers.cookie || '');
-  const session = store.sessions[cookies.tmall_session];
+  const rawSession = store.sessions[cookies.tmall_session];
+  const session = rawSession && rawSession.createdAt && (Date.now() - new Date(rawSession.createdAt).getTime() < SESSION_AGE * 1000)
+    ? rawSession
+    : null;
+  if (rawSession && !session) {
+    // Expire stale session proactively
+    delete store.sessions[cookies.tmall_session];
+    forceSaveStore();
+  }
   const user = session ? store.users.find((u) => u.id === session.userId) : null;
   let guestId = cookies.tmall_guest;
   if (!guestId) {
     guestId = `g_${randomBytes(10).toString('hex')}`;
-    addCookie(res, `tmall_guest=${guestId}; Path=/; HttpOnly; SameSite=Lax${process.env.NODE_ENV === 'production' ? '; Secure' : ''}; Max-Age=31536000`);
+    addCookie(res, `tmall_guest=${guestId}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=31536000`);
   }
-  return { user, guestId, ownerId: user ? `u_${user.id}` : guestId, session };
+  return { user, guestId, ownerId: user ? `u_${user.id}` : guestId, session, sessionToken: session ? cookies.tmall_session : null };
+}
+
+// Browsers send Origin even on same-origin POST/PUT/DELETE, so the page's own
+// address (taken from the Host header it used to reach us) must always pass.
+// '; Secure' when the site is served over HTTPS (directly in production, or via a proxy).
+function secureFlag(req) {
+  return process.env.NODE_ENV === 'production' || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+}
+
+function isAllowedOrigin(req, origin) {
+  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+  return origin === `${proto}://${req.headers.host}` || ALLOWED_ORIGINS.has(origin);
 }
 
 function publicUser(user) {
@@ -233,17 +372,89 @@ function verifyPassword(password, stored) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+// Security: async scrypt for login to avoid blocking event loop on CPU-bound hash
+const scryptAsync = promisify(require('node:crypto').scrypt);
+async function verifyPasswordAsync(password, stored) {
+  const [salt, hash] = String(stored).split(':');
+  if (!salt || !hash) return false;
+  const actual = await scryptAsync(password, salt, 64);
+  const expected = Buffer.from(hash, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/* ---------- login throttling ---------- */
+
+/**
+ * TODO(you) 1 of 2 — WHO is being throttled?
+ * Return the list of counter keys this sign-in attempt counts against.
+ * The attempt is refused while ANY of these keys is locked.
+ *   email  normalized address typed into the form, e.g. "ama@example.com"
+ *   ip     the caller's address, e.g. "::1" or "127.0.0.1" when testing locally
+ * Examples of valid answers: [`email:${email}`]   [`ip:${ip}`]
+ *   [`email:${email}`, `ip:${ip}`]   [`pair:${email}|${ip}`]
+ */
+function loginThrottleKeys(email, ip) {
+  // Default policy (tune as needed): one machine guessing one account, and one machine
+  // guessing many accounts. No email-only key, so strangers can't lock a real owner out.
+  return [`pair:${email}|${ip}`, `ip:${ip}`];
+}
+
+/**
+ * TODO(you) 2 of 2 — HOW LONG is a key locked?
+ * Called on every sign-in attempt, with the attempt count so far for one key
+ * (1, 2, 3, ...). Successful sign-in resets the count; so does an hour with no
+ * attempts. Return milliseconds to refuse further attempts, or 0 for no lock.
+ */
+function lockoutMs(attempts) {
+  // Default policy (tune as needed): 5 free attempts, then 2s, 4s, 8s ... capped at 15 minutes.
+  const FREE_ATTEMPTS = 5;
+  if (attempts <= FREE_ATTEMPTS) return 0;
+  return Math.min(1000 * 2 ** (attempts - FREE_ATTEMPTS), 15 * 60 * 1000);
+}
+
+// Milliseconds until every key is unlocked (0 = the attempt may go ahead).
+function loginLockRemaining(keys, now = Date.now()) {
+  return Math.max(0, ...keys.map((key) => (loginThrottle.get(key)?.lockedUntil || 0) - now));
+}
+
+// Counted BEFORE the password check: the check is async, so counting afterwards
+// would let a burst of parallel guesses all slip past the lock together.
+function recordLoginAttempt(keys, now = Date.now()) {
+  keys.forEach((key) => {
+    const entry = loginThrottle.get(key) || { attempts: 0, lockedUntil: 0, lastAttempt: 0 };
+    entry.attempts += 1;
+    entry.lastAttempt = now;
+    const lock = lockoutMs(entry.attempts);
+    if (lock > 0) entry.lockedUntil = now + lock;
+    loginThrottle.set(key, entry);
+  });
+}
+
+function clearLoginAttempts(keys) {
+  keys.forEach((key) => loginThrottle.delete(key));
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    // Security: check Content-Length BEFORE reading body (S5)
+    const contentLength = Number(req.headers['content-length']);
+    if (contentLength > 8_000_000) {
+      req.destroy();
+      return reject(new Error('Payload too large (max 8 MB)'));
+    }
+    const chunks = [];
+    let total = 0;
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 8_000_000) {
-        reject(new Error('Payload too large (max 8 MB)'));
+      chunks.push(chunk);
+      total += chunk.length;
+      // Double-check while streaming (defense in depth)
+      if (total > 8_000_000) {
         req.destroy();
+        return reject(new Error('Payload too large (max 8 MB)'));
       }
     });
     req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw) return resolve({});
       try { resolve(JSON.parse(raw)); } catch { reject(new Error('Invalid JSON body')); }
     });
@@ -253,13 +464,17 @@ function readBody(req) {
 
 /* ---------- domain helpers ---------- */
 
-function getCart(ownerId) {
-  if (!store.carts[ownerId]) store.carts[ownerId] = [];
+// Security: getCart returns non-mutating snapshot for GETs; returns shared ref for writes
+function getCart(ownerId, allowCreate = true) {
+  if (!store.carts[ownerId]) {
+    if (!allowCreate) return [];
+    store.carts[ownerId] = [];
+  }
   return store.carts[ownerId];
 }
 
 function cartSummary(ownerId) {
-  const items = getCart(ownerId);
+  const items = getCart(ownerId, false); // No mutation on read (S6)
   return {
     items,
     count: items.reduce((sum, item) => sum + item.quantity, 0),
@@ -304,14 +519,38 @@ function sortProducts(products, sort) {
 
 /* ---------- reviews, wishlist, recommendations, coupons ---------- */
 
-function reviewStats(productId) {
+// Performance: O(P×R) scan→Map per decorate — P1. Use Map for O(1) lookups (P5).
+const reviewStatsMap = new Map();
+function updateReviewStats(productId) {
   const reviews = store.reviews.filter((r) => r.productId === Number(productId));
-  return {
+  reviewStatsMap.set(Number(productId), {
     rating: reviews.length ? Number((reviews.reduce((sum, r) => sum + r.rating, 0) / reviews.length).toFixed(1)) : 0,
     reviewCount: reviews.length,
-  };
+  });
 }
-
+function reviewStats(productId) {
+  if (!reviewStatsMap.has(Number(productId))) updateReviewStats(productId);
+  return reviewStatsMap.get(Number(productId));
+}
+function refreshAllReviewStats() {
+  const counts = new Map();
+  store.reviews.forEach((r) => {
+    const id = Number(r.productId);
+    if (!counts.has(id)) counts.set(id, 0);
+    counts.set(id, counts.get(id) + 1);
+  });
+  counts.forEach((count, id) => {
+    const byId = store.reviews.filter((r) => Number(r.productId) === id);
+    reviewStatsMap.set(id, {
+      rating: count ? Number((byId.reduce((s, r) => s + r.rating, 0) / count).toFixed(1)) : 0,
+      reviewCount: count,
+    });
+  });
+  // Clean up for deleted products
+  for (const [id] of reviewStatsMap) {
+    if (!productsIndex.has(id)) reviewStatsMap.delete(id);
+  }
+}
 function decorate(product) {
   return { ...product, ...reviewStats(product.id) };
 }
@@ -399,46 +638,68 @@ async function handleApi(req, res, url) {
     const { name, email, password } = await readBody(req);
     const cleanName = String(name || '').trim();
     const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPassword = String(password || '');
     if (cleanName.length < 2 || cleanName.length > 40) return json(res, 400, { error: 'Name must be 2–40 characters' });
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return json(res, 400, { error: 'Enter a valid email address' });
-    if (String(password || '').length < 6) return json(res, 400, { error: 'Password must be at least 6 characters' });
-    if (store.users.some((u) => u.email === cleanEmail)) return json(res, 409, { error: 'An account with that email already exists' });
+    if (cleanPassword.length < 6 || cleanPassword.length > MAX_PASSWORD_LEN) return json(res, 400, { error: 'Password must be 6–256 characters' });
+    if (store.users.some((u) => u.email === cleanEmail)) return json(res, 409, { error: 'That email is already in use' });
 
     const user = {
-      id: `u_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`,
+      id: `u_${Date.now().toString(36)}_${randomBytes(8).toString('hex')}`, // I4 - more entropy
       name: cleanName,
       email: cleanEmail,
-      passwordHash: hashPassword(String(password)),
+      passwordHash: hashPassword(cleanPassword),
       createdAt: new Date().toISOString(),
     };
     store.users.push(user);
     mergeGuestInto(user, ctx);
+    // Session rotation on privilege escalation (S6)
+    Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
     const token = randomBytes(24).toString('hex');
     store.sessions[token] = { userId: user.id, createdAt: new Date().toISOString() };
     saveStore();
-    addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${process.env.NODE_ENV === 'production' ? '; Secure' : ''}; Max-Age=${SESSION_AGE}`);
+    addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
     return json(res, 201, { user: publicUser(user) });
   }
 
   if (resource === 'auth' && rawId === 'login' && method === 'POST') {
     const { email, password } = await readBody(req);
-    const user = store.users.find((u) => u.email === String(email || '').trim().toLowerCase());
-    if (!user || !verifyPassword(String(password || ''), user.passwordHash)) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const user = store.users.find((u) => u.email === cleanEmail);
+    // Security: login throttling (S5) — policy lives in loginThrottleKeys() / lockoutMs()
+    const throttleKeys = loginThrottleKeys(cleanEmail, req.socket.remoteAddress || 'unknown');
+    const waitMs = loginLockRemaining(throttleKeys);
+    if (waitMs > 0) {
+      const seconds = Math.ceil(waitMs / 1000);
+      return json(res, 429, { error: `Too many sign-in attempts. Try again in ${seconds}s.`, retryAfter: seconds }, { 'Retry-After': String(seconds) });
+    }
+    recordLoginAttempt(throttleKeys);
+
+    // Security: verify password with timing-attack defense — always run scrypt even for bad emails (S2)
+    const hashToCheck = user ? user.passwordHash : hashPassword('definitely-not-a-real-password');
+    const passwordOk = await verifyPasswordAsync(String(password || ''), hashToCheck);
+    if (!user || !passwordOk) {
       return json(res, 401, { error: 'Incorrect email or password' });
     }
+    clearLoginAttempts(throttleKeys);
+
+    // Session rotation (privilege escalation)
+    Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
+
     const token = randomBytes(24).toString('hex');
     store.sessions[token] = { userId: user.id, createdAt: new Date().toISOString() };
-
     mergeGuestInto(user, ctx);
     saveStore();
-    addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${process.env.NODE_ENV === 'production' ? '; Secure' : ''}; Max-Age=${SESSION_AGE}`);
+    addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
     return json(res, 200, { user: publicUser(user), cart: getCart(`u_${user.id}`).length });
   }
 
   if (resource === 'auth' && rawId === 'logout' && method === 'POST') {
-    if (ctx.session) delete store.sessions[Object.keys(store.sessions).find((key) => store.sessions[key] === ctx.session)];
-    saveStore();
-    addCookie(res, `tmall_session=; Path=/; HttpOnly; SameSite=Lax${process.env.NODE_ENV === 'production' ? '; Secure' : ''}; Max-Age=0`);
+    if (ctx.sessionToken) {
+      delete store.sessions[ctx.sessionToken];
+      saveStore();
+    }
+    addCookie(res, `tmall_session=; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=0`);
     return json(res, 200, { ok: true });
   }
 
@@ -546,13 +807,15 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const cart = getCart(ctx.ownerId);
     if (!cart.length) return json(res, 400, { error: 'Your cart is empty' });
-    for (const item of cart) {
-      const product = store.products.find((candidate) => candidate.id === item.id);
-      if (!product || item.quantity > product.stock) {
-        return json(res, 400, { error: `${product?.name || 'An item'} no longer has enough stock` });
-      }
-    }
     const items = cart.map((item) => ({ ...item }));
+
+    // Security: verify stock at checkout (I1 - prevents oversold orders)
+    for (const item of items) {
+      const product = productsIndex.get(item.id);
+      if (!product) return json(res, 400, { error: `Product #${item.id} is no longer available` });
+      if (item.quantity > product.stock) return json(res, 400, { error: `Only ${product.stock} of ${product.name} left` });
+    }
+
     const subtotal = Number(items.reduce((sum, item) => sum + item.price * item.quantity, 0).toFixed(2));
     let discount = 0;
     let coupon = null;
@@ -578,7 +841,7 @@ async function handleApi(req, res, url) {
     store.points[ctx.ownerId] += pointsEarned;
 
     const order = {
-      id: `TM${Date.now().toString(36).toUpperCase()}`,
+      id: `TM${Date.now().toString(36).toUpperCase()}-${randomBytes(4).toString('hex')}`,
       ownerId: ctx.ownerId,
       ownerName: ctx.user?.name || 'Guest',
       createdAt: new Date().toISOString(),
@@ -595,7 +858,7 @@ async function handleApi(req, res, url) {
       status: 'Confirmed',
     };
     items.forEach((item) => {
-      const product = store.products.find((p) => p.id === item.id);
+      const product = productsIndex.get(item.id);
       if (product) product.stock = Math.max(0, product.stock - item.quantity);
     });
     store.orders.unshift(order);
@@ -606,8 +869,9 @@ async function handleApi(req, res, url) {
 
   if (resource === 'orders' && method === 'GET') {
     const orders = store.orders.filter((order) => order.ownerId === ctx.ownerId);
+    // I5: compare string IDs (order.id is string, `id` from path is Number)
     if (id !== null) {
-      const order = orders.find((o) => o.id === id);
+      const order = orders.find((o) => String(o.id) === String(id));
       return order ? json(res, 200, order) : json(res, 404, { error: 'Order not found' });
     }
     return json(res, 200, { orders, count: orders.length });
@@ -660,7 +924,7 @@ async function handleApi(req, res, url) {
     return json(res, 200, {
       ids,
       count: ids.length,
-      products: ids.map((pid) => store.products.find((p) => p.id === pid)).filter(Boolean).map(decorate),
+      products: ids.map((pid) => productsIndex.get(pid)).filter(Boolean).map(decorate),
     });
   }
 
@@ -741,6 +1005,7 @@ async function handleApi(req, res, url) {
       createdAt: new Date().toISOString(),
     };
     store.reviews.unshift(review);
+    updateReviewStats(id); // keep the cached rating/reviewCount in step
     saveStore();
     return json(res, 201, review);
   }
@@ -766,18 +1031,25 @@ async function handleApi(req, res, url) {
         if (!query || value.toLowerCase().includes(query)) terms.add(value);
       });
     });
-    if (query.length >= 2) {
-      const history = store.searchHistory[ctx.ownerId] || (store.searchHistory[ctx.ownerId] = []);
-      history.unshift({ term: query, createdAt: new Date().toISOString() });
-      store.searchHistory[ctx.ownerId] = history.slice(0, 20);
-    }
+    // GET is read-only: suggestions fire on every keystroke, so recording here would
+    // fill trending with half-typed prefixes. Searches are recorded by POST /api/search.
     const counts = Object.values(store.searchHistory).flat().reduce((acc, entry) => {
       acc[entry.term] = (acc[entry.term] || 0) + 1;
       return acc;
     }, {});
     const trending = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([term]) => ({ term, trending: true }));
-    saveStore();
     return json(res, 200, { suggestions: [...terms].slice(0, 8).map((term) => ({ term })), trending });
+  }
+
+  // Record a search the shopper actually ran (submitted, or picked from suggestions).
+  if (resource === 'search' && method === 'POST') {
+    const { term } = await readBody(req);
+    const clean = String(term || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (clean.length < 2 || clean.length > 60) return json(res, 400, { error: 'Search term must be 2–60 characters' });
+    const history = store.searchHistory[ctx.ownerId] || [];
+    store.searchHistory[ctx.ownerId] = [{ term: clean, createdAt: new Date().toISOString() }, ...history].slice(0, 20);
+    saveStore();
+    return json(res, 201, { ok: true });
   }
 
   if (resource === 'profile' && method === 'GET') {
@@ -933,6 +1205,7 @@ async function handleApi(req, res, url) {
       img: String(body.img || 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=460&h=460&fit=crop'),
     };
     store.products.unshift(product);
+    productsIndex.set(product.id, product);
     saveStore();
     return json(res, 201, decorate(product));
   }
@@ -943,6 +1216,8 @@ async function handleApi(req, res, url) {
     if (index === -1) return json(res, 404, { error: 'Product not found' });
     if (method === 'DELETE') {
       store.products.splice(index, 1);
+      productsIndex.delete(targetId);
+      reviewStatsMap.delete(targetId);
       saveStore();
       return json(res, 200, { ok: true });
     }
@@ -1034,37 +1309,67 @@ function serveStatic(req, res, url) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found');
       return;
     }
+    securityHeaders(res);
     res.writeHead(200, {
       'Content-Type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
     });
-    fs.createReadStream(filePath).pipe(res);
+    // Security: handle stream errors to prevent process crash (S8)
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.writableEnded) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('File not available');
+      }
+      stream.destroy();
+    });
+    res.on('error', () => stream.destroy());
+    stream.pipe(res);
   });
 }
 
 /* ---------- server ---------- */
 
 const server = http.createServer((req, res) => {
-  // Enhanced security headers
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'strict-dynamic'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests");
-  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
+  // Global concurrency limiter (S9)
+  if (concurrentRequests >= MAX_CONCURRENT_REQUESTS) {
+    return json(res, 503, { error: 'Server overloaded, try again' });
+  }
+  // 'finish' and 'close' can both fire for one response: count it down exactly once.
+  concurrentRequests++;
+  let counted = true;
+  const release = () => { if (counted) { counted = false; concurrentRequests--; } };
+  res.once('finish', release);
+  res.once('close', release);
+
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Security: refuse other sites before doing any work. No Origin header means a
+  // same-origin GET or a non-browser client such as curl.
+  const origin = req.headers.origin;
+  if (origin) {
+    if (!isAllowedOrigin(req, origin)) return json(res, 403, { error: 'Cross-origin access denied' });
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   if (url.pathname.startsWith('/api/')) {
-    handleApi(req, res, url).catch((error) => json(res, 400, { error: error.message }));
+    handleApi(req, res, url)
+      .catch((error) => json(res, 400, { error: error.message }));
+    return;
   } else if (req.method === 'GET' || req.method === 'HEAD') {
     serveStatic(req, res, url);
+    return;
   } else {
     json(res, 405, { error: 'Method not allowed' });
   }
 });
 
+// Security: server settings
+server.headersTimeout = 30000;
+server.requestTimeout = 30000;
+server.maxConnections = 1000;
+
 server.listen(PORT, () => {
   console.log(`Tmall clone running at http://localhost:${PORT}`);
+  refreshAllReviewStats(); // Precompute review stats map (P1)
+  forceSaveStore(); // Force-save new store after load
 });

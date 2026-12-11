@@ -272,7 +272,7 @@ function renderCart(summary) {
   const discountText = $("#cart-discount");
   if (discountText) discountText.textContent = `- ${money(discount)}`;
   const shippingNote = $("#shipping-note");
-  if (shippingNote) shippingNote.textContent = summary.subtotal >= 200 ? "🎉 You've unlocked free shipping!" : `Add ${money(200 - summary.subtotal)} more for free shipping`;
+  if (shippingNote) shippingNote.textContent = summary.subtotal >= 200 ? "You've unlocked free shipping!" : `Add ${money(200 - summary.subtotal)} more for free shipping`;
   if (!list) return;
   list.innerHTML = summary.items.length
     ? summary.items.map((item) => `
@@ -699,6 +699,8 @@ async function applyCoupon() {
 
 /* ---------------- search suggestions ---------------- */
 
+// Trending terms are typed by other shoppers, so they go through escapeHtml() (defined at the top).
+
 function renderSuggestions(items) {
   const box = $("#suggestions");
   if (!box) return;
@@ -719,6 +721,12 @@ async function loadSuggestions() {
   }
   const pool = [...facets.categories, ...facets.origins, ...facets.brands, ...new Set(products.map((p) => p.name))];
   renderSuggestions(pool.filter((t) => !query || t.toLowerCase().includes(query.toLowerCase())).slice(0, 8).map((term) => ({ term })));
+}
+
+// Feeds "trending". Fire-and-forget: a failure here should never block searching.
+function recordSearch(term) {
+  if (!useApi || term.trim().length < 2) return;
+  api("/search", { method: "POST", body: JSON.stringify({ term }) }).catch(() => {});
 }
 
 /* ---------------- profile dashboard ---------------- */
@@ -1061,7 +1069,7 @@ async function openDetail(id) {
       <p class="detail-desc">${escapeHtml(product.description || "A quality pick from Tmall.")}</p>
       <div class="detail-actions">
         <button class="cart-btn" data-id="${product.id}">Add to Cart</button>
-        <button class="ghost-btn" id="detail-similar" data-id="${product.id}">📷 Find similar</button>
+        <button class="ghost-btn" id="detail-similar" data-id="${product.id}">Find similar</button>
       </div>
     </div>
     <div class="reviews-section" id="reviews-section">
@@ -1241,9 +1249,14 @@ $("#suggestions")?.addEventListener("click", (event) => {
   searchInput.value = button.dataset.term;
   $("#suggestions")?.classList.remove("show");
   applyFilters();
+  recordSearch(searchInput.value);
   $("#products")?.scrollIntoView({ behavior: "smooth" });
 });
-$(".search-container")?.addEventListener("submit", (e) => { e.preventDefault(); $("#products")?.scrollIntoView({ behavior: "smooth" }); });
+$(".search-container")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  recordSearch(searchInput?.value || "");
+  $("#products")?.scrollIntoView({ behavior: "smooth" });
+});
 document.querySelectorAll(".filter-pill").forEach((button) => button.addEventListener("click", () => {
   document.querySelectorAll(".filter-pill").forEach((b) => b.classList.remove("selected"));
   button.classList.add("selected");
