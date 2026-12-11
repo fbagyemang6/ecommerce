@@ -66,6 +66,7 @@ You can also open `index.html` directly. Without the server, the page falls back
 | `GET` | `/api/coupons` | Available coupon codes |
 | `POST` | `/api/coupons/validate` | `{ code, subtotal }` → validity + discount |
 | `GET` | `/api/suggestions?q=` | Search suggestions + trending terms |
+| `POST` | `/api/search` | Record a submitted search `{ term }` (feeds trending) |
 | `GET` | `/api/profile` | Account stats + reviews |
 | `GET` / `POST` | `/api/addresses` | List / create `{ name, phone, line1, ... }` |
 | `PUT` / `DELETE` | `/api/addresses/:id` | Update / remove address |
