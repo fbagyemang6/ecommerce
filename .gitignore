@@ -1,5 +1,6 @@
 node_modules/
 data/store.json
 data/store.json.tmp
+data/store.json.tmp-sync
 data/uploads/
 .DS_Store

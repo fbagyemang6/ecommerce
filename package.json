@@ -4,7 +4,8 @@
   "private": true,
   "description": "Tmall homepage clone with a zero-dependency Node backend",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=18"

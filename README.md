@@ -20,6 +20,8 @@ The configured admin account is synchronized at startup, and its existing sessio
 
 You can also open `index.html` directly. Without the server, the page falls back to built-in product data, a localStorage cart, and local colour matching — accounts and uploads need the server.
 
+Run the tests with `npm test` (Node's built-in test runner, no install needed).
+
 ## What you can do
 
 - **Browse** 28 products on the homepage, with search and price filters.
@@ -83,7 +85,25 @@ You can also open `index.html` directly. Without the server, the page falls back
 ## Data
 
 - `data/products.json` — seed catalog (brands, origins, colours, stock, descriptions)
-- `data/store.json` — runtime state: users, sessions, carts, orders, visual searches (auto-created, gitignored)
+- `data/store.json` — runtime state: users, sessions, carts, orders, visual searches (auto-created, gitignored, owner-only permissions)
 - `data/uploads/` — uploaded search images (gitignored)
 
-Delete `data/store.json` and `data/uploads/` while the server is stopped to reset everything.
+Delete `data/store.json` and `data/uploads/` while the server is stopped to reset everything. Set `DATA_DIR=/some/folder` to keep runtime state somewhere else.
+
+Changes are saved within 1.5 seconds, in the background, and always on shutdown (Ctrl+C or `SIGTERM`).
+
+## Security
+
+- **Only the storefront is served**: `/index.html`, `/src/…` and `/uploads/…`. The data file, server code and anything else return 404.
+- **Passwords** are hashed with scrypt (N=2^14, r=8, p=5, as recommended by OWASP) off the main thread. Hashes from older versions keep working and are upgraded automatically at the next sign-in.
+- **Sessions**: the cookie holds a 256-bit random token; `store.json` keeps only its SHA-256, so a copy of the file can't be used to sign in. Expired sessions are removed automatically.
+- **Sign-in throttling**: 5 free attempts, then waits of 2 s, 4 s, 8 s … up to 15 minutes (per email+IP and per IP).
+- **Encryption at rest (optional)**: set `STORE_ENCRYPTION_KEY` to encrypt `store.json` with AES-256-GCM, which also detects tampering. An existing unencrypted file is encrypted on the next save.
+
+```bash
+# generate a key once and keep it safe — without it the data can't be read
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+STORE_ENCRYPTION_KEY='<that key>' npm start
+```
+
+The server refuses to start (with a clear message) if the file is encrypted and the key is missing or wrong. Uploaded images are not encrypted.
