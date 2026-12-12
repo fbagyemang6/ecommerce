@@ -63,12 +63,13 @@ const MAX_CART_LINES = 50;
 const SEARCH_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const MAX_UPLOAD_BYTES = 2_000_000; // the storefront uploads a resized copy, typically ~100 KB
 
-// Limits on actions that create data, per client IP (in memory; a restart resets them).
+// Limits on actions that create data, per client IP. Saved with the store, so a restart
+// does not hand out a fresh allowance (see restoreRateLimits).
 // Reviews need no counter: each account gets one review per product.
 const SIGNUP_LIMIT = { max: 5, windowMs: 60 * 60 * 1000 }; // new accounts per hour
 const UPLOAD_LIMIT = { max: 20, windowMs: 10 * 60 * 1000 }; // photo searches per 10 minutes
 
-// Login throttling (S5). In memory only, so restarting the server clears every lock.
+// Login throttling (S5). Saved with the store, so restarting the server keeps every lock.
 // key -> { attempts, lockedUntil (ms timestamp, 0 = not locked), lastAttempt }
 const loginThrottle = new Map();
 const LOGIN_THROTTLE_FORGET_MS = 60 * 60 * 1000; // drop a key after 1h with no attempts
@@ -270,7 +271,10 @@ let writing = null;        // promise of the write in progress
 let writeQueued = false;   // a write was requested while another was in progress
 
 function serializeStore() {
-  const text = JSON.stringify(store, null, STORE_KEY ? 0 : 2);
+  // Sign-in locks and per-network counters live in Maps while running; they are written
+  // alongside the data (and encrypted with it) so a restart can't be used to reset them.
+  const snapshot = { ...store, rateLimits: { login: [...loginThrottle], actions: [...actionCounters] } };
+  const text = JSON.stringify(snapshot, null, STORE_KEY ? 0 : 2);
   return STORE_KEY ? security.encryptStore(text, STORE_KEY) : text;
 }
 
@@ -329,6 +333,23 @@ const DUMMY_PASSWORD_HASH = security.hashPasswordSync(randomBytes(16).toString('
 
 const actionCounters = new Map(); // key -> { count, resetAt }
 
+// Reloads saved locks and counters, skipping any that have already run out.
+function restoreRateLimits(saved, now = Date.now()) {
+  const entries = (list) => (Array.isArray(list) ? list : []).filter((item) => Array.isArray(item) && typeof item[0] === 'string' && item[1] && typeof item[1] === 'object');
+  entries(saved?.actions).forEach(([key, entry]) => {
+    if (Number(entry.resetAt) > now) actionCounters.set(key, { count: Number(entry.count) || 0, resetAt: Number(entry.resetAt) });
+  });
+  entries(saved?.login).forEach(([key, entry]) => {
+    const lockedUntil = Number(entry.lockedUntil) || 0;
+    const lastAttempt = Number(entry.lastAttempt) || 0;
+    if (lockedUntil > now || now - lastAttempt <= LOGIN_THROTTLE_FORGET_MS) {
+      loginThrottle.set(key, { attempts: Number(entry.attempts) || 0, lockedUntil, lastAttempt });
+    }
+  });
+}
+restoreRateLimits(store.rateLimits);
+delete store.rateLimits; // the Maps are the live copy; serializeStore writes them back
+
 function clientIp(req) {
   if (TRUST_PROXY) {
     // The proxy appends the address it saw, so the LAST entry is the one we can trust.
@@ -352,6 +373,7 @@ function takeActionSlot(key, { max, windowMs }, now = Date.now()) {
   }
   if (entry.count >= max) return Math.ceil((entry.resetAt - now) / 1000);
   entry.count += 1;
+  saveStore(); // batched; makes the new count survive a restart
   return 0;
 }
 
@@ -657,10 +679,12 @@ function recordLoginAttempt(keys, now = Date.now()) {
     if (lock > 0) entry.lockedUntil = now + lock;
     loginThrottle.set(key, entry);
   });
+  saveStore(); // batched; makes the attempt count survive a restart
 }
 
 function clearLoginAttempts(keys) {
   keys.forEach((key) => loginThrottle.delete(key));
+  saveStore();
 }
 
 function readBody(req) {
@@ -1615,8 +1639,8 @@ async function handleApi(req, res, url) {
 
   if (resource === 'legal' && method === 'GET') {
     return json(res, 200, {
-      disclaimer: 'Tmall™ is a registered trademark of Tmall Holdings Limited. This online shopping platform is operated by Tmall International Limited. All products and brands depicted are trademarks or registered trademarks of their respective owners. Use of this website constitutes acceptance of our Terms of Service and Privacy Policy.',
-      effectiveDate: new Date().toLocaleDateString()
+      disclaimer: 'This is an independent student demo store built for learning. It is not affiliated with, endorsed by or operated by Tmall, Alibaba Group or any of their companies. Product names and brands shown belong to their owners. No real orders are delivered and no payments are taken.',
+      effectiveDate: '2026-12-12',
     });
   }
 

@@ -657,3 +657,42 @@ test('saved addresses: fields and count are limited', async (t) => {
   assert.equal((await post(app.base, '/api/addresses', address(10), cookie)).status, 400);
   await app.stop();
 });
+
+/* ---------- restarts keep sign-in locks and per-network limits ---------- */
+
+test('a restart does not reset sign-in locks or the sign-up limit', async (t) => {
+  const dataDir = tempDataDir(t);
+  let app = await startServer(t, dataDir);
+  for (let i = 0; i < 5; i += 1) await signUp(app.base, `User ${i}`, `user${i}@example.com`);
+  const wrong = () => post(app.base, '/api/auth/login', { email: 'user0@example.com', password: 'wrong-password' });
+  for (let i = 0; i < 6; i += 1) await wrong(); // 5 free attempts, the 6th starts a lock
+  assert.equal((await wrong()).status, 429);
+  await app.stop();
+
+  app = await startServer(t, dataDir);
+  assert.equal((await wrong()).status, 429, 'restart cleared the sign-in lock');
+  const sixth = await post(app.base, '/api/auth/register', { name: 'Late', email: 'late@example.com', password: 'secret12' });
+  assert.equal(sixth.status, 429, 'restart reset the sign-up limit');
+  await app.stop();
+});
+
+test('saved locks and limits that have run out are dropped at startup; live ones are kept', async (t) => {
+  const dataDir = tempDataDir(t);
+  const now = Date.now();
+  const past = now - 2 * 60 * 60 * 1000;
+  seedStore(dataDir, {
+    rateLimits: {
+      actions: [['signup:old', { count: 5, resetAt: past }], ['signup:live', { count: 3, resetAt: now + 30 * 60 * 1000 }]],
+      login: [
+        ['ip:old', { attempts: 40, lockedUntil: past, lastAttempt: past }],
+        ['ip:locked', { attempts: 9, lockedUntil: now + 10 * 60 * 1000, lastAttempt: now }],
+      ],
+    },
+  });
+  const app = await startServer(t, dataDir);
+  await app.stop();
+  const saved = JSON.parse(readStore(dataDir)).rateLimits;
+  assert.deepEqual(saved.actions.map(([key]) => key), ['signup:live']);
+  assert.deepEqual(saved.login.map(([key]) => key), ['ip:locked']);
+  assert.equal(saved.login[0][1].attempts, 9);
+});

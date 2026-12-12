@@ -84,6 +84,10 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | `GET` | `/api/admin/users` | All users (admin only) |
 | `GET` | `/api/admin/security-events?limit=` | Security log, newest first, with `intact` (admin only) |
 
+## Tests
+
+`npm test` runs the test suite (Node 20 or newer). GitHub Actions runs it on Node 20, 22 and 24 for every pull request and every push to `main`.
+
 ## Data
 
 - `data/products.json` — seed catalog (brands, origins, colours, stock, descriptions)
@@ -103,7 +107,7 @@ Changes are saved within 1.5 seconds, in the background, and always on shutdown 
 - **Security log**: sign-ins, failed and blocked attempts, password changes and admin changes (order status, stock, products) are recorded with time and IP, never passwords. Each entry carries an HMAC over the one before it, so editing, deleting or reordering entries is detected (`intact: false` in `/api/admin/security-events`). With `STORE_ENCRYPTION_KEY` set, the HMAC key is derived from it (HKDF), so the log can't be re-forged without the key. The newest 2,000 entries are kept.
 - **Headers**: a strict Content-Security-Policy, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY`, and over HTTPS `Strict-Transport-Security` for one year.
 - **Sign-in throttling**: 5 free attempts, then waits of 2 s, 4 s, 8 s … up to 15 minutes (per email+IP and per IP).
-- **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. Behind one reverse proxy (Nginx, Render…), start with `TRUST_PROXY=1` so the visitor's address and HTTPS are read from `X-Forwarded-For` / `X-Forwarded-Proto`. Without it those headers are ignored, because anyone could fake them.
+- **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. These counters and sign-in locks are saved with the data, so restarting the server does not reset them. Behind one reverse proxy (Nginx, Render…), start with `TRUST_PROXY=1` so the visitor's address and HTTPS are read from `X-Forwarded-For` / `X-Forwarded-Proto`. Without it those headers are ignored, because anyone could fake them.
 - **Uploads** must really be PNG, JPG or WebP images (their first bytes are checked), under 2 MB.
 - **Encryption at rest (optional)**: set `STORE_ENCRYPTION_KEY` to encrypt `store.json` with AES-256-GCM, which also detects tampering. An existing unencrypted file is encrypted on the next save.
 
