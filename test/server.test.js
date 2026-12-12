@@ -21,7 +21,7 @@ function tempDataDir(t) {
 
 function serverEnv(dataDir, extra = {}) {
   const env = { ...process.env, PORT: '0', DATA_DIR: dataDir, ...extra };
-  for (const key of ['STORE_ENCRYPTION_KEY', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'ORIGIN_WHITELIST', 'NODE_ENV']) {
+  for (const key of ['STORE_ENCRYPTION_KEY', 'STORE_ENCRYPTION_KEY_PREVIOUS', 'TRUST_PROXY', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'ORIGIN_WHITELIST', 'NODE_ENV']) {
     if (!(key in extra)) delete env[key];
   }
   return env;
@@ -508,5 +508,152 @@ test('a cart holds at most 50 different products', async (t) => {
   // More of something already in the cart is still fine
   assert.equal((await post(app.base, '/api/cart', { id: 1000 }, cookie)).status, 200);
   assert.equal((await getJson(app.base, '/api/cart', cookie)).items.length, 50);
+  await app.stop();
+});
+
+/* ---------- tier 3 security: key rotation, passwords, sessions, audit log, headers ---------- */
+
+test('key rotation: a store saved with the old key is re-encrypted with the new one at startup', async (t) => {
+  const dataDir = tempDataDir(t);
+  const oldKey = randomBytes(32).toString('base64');
+  const newKey = randomBytes(32).toString('hex');
+  let app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: oldKey });
+  await signUp(app.base, 'Kofi', 'kofi@example.com');
+  await app.stop();
+
+  app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: newKey, STORE_ENCRYPTION_KEY_PREVIOUS: oldKey });
+  await app.stop();
+  const envelope = JSON.parse(readStore(dataDir));
+  assert.equal(envelope.keyId, security.keyId(security.parseEncryptionKey(newKey)), 'store still uses the old key');
+
+  // The old key can now be dropped; it no longer opens the file.
+  app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: newKey });
+  assert.equal((await post(app.base, '/api/auth/login', { email: 'kofi@example.com', password: 'secret12' })).status, 200);
+  await app.stop();
+  const oldOnly = await runUntilExit(dataDir, { STORE_ENCRYPTION_KEY: oldKey });
+  assert.equal(oldOnly.code, 1);
+  const previousOnly = await runUntilExit(dataDir, { STORE_ENCRYPTION_KEY_PREVIOUS: oldKey });
+  assert.equal(previousOnly.code, 1);
+  assert.match(previousOnly.output, /needs STORE_ENCRYPTION_KEY/);
+});
+
+test('new passwords: weak ones are refused; changing needs the current one and signs out other devices', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const register = (password) => post(app.base, '/api/auth/register', { name: 'Yaw', email: 'yaw@example.com', password });
+  for (const weak of ['short1', 'password123', 'aaaaaaaaaa', 'yaw-is-great']) {
+    assert.equal((await register(weak)).status, 400, `accepted weak password ${weak}`);
+  }
+  const laptop = sessionCookie(await register('blue-river-42'));
+  const phone = sessionCookie(await post(app.base, '/api/auth/login', { email: 'yaw@example.com', password: 'blue-river-42' }));
+  // Signing in on the phone already replaced the laptop's session (one session per account).
+  assert.equal((await getJson(app.base, '/api/auth', laptop)).user, null);
+
+  const change = (body, cookie) => post(app.base, '/api/auth/password', body, cookie);
+  assert.equal((await change({ currentPassword: 'blue-river-42', newPassword: 'green-hill-77' })).status, 401, 'no session');
+  assert.equal((await change({ currentPassword: 'wrong-one', newPassword: 'green-hill-77' }, phone)).status, 401);
+  assert.equal((await change({ currentPassword: 'blue-river-42', newPassword: 'password1' }, phone)).status, 400);
+  const changed = await change({ currentPassword: 'blue-river-42', newPassword: 'green-hill-77' }, phone);
+  assert.equal(changed.status, 200);
+  const fresh = sessionCookie(changed);
+  assert.ok(fresh && fresh !== phone, 'no new session issued');
+  assert.equal((await getJson(app.base, '/api/auth', phone)).user, null, 'old session still signed in');
+  assert.equal((await getJson(app.base, '/api/auth', fresh)).user?.email, 'yaw@example.com');
+  assert.equal((await post(app.base, '/api/auth/login', { email: 'yaw@example.com', password: 'blue-river-42' })).status, 401);
+  assert.equal((await post(app.base, '/api/auth/login', { email: 'yaw@example.com', password: 'green-hill-77' })).status, 200);
+  await app.stop();
+});
+
+test('sessions end after 3 days without a visit, even within the 7-day limit', async (t) => {
+  const dataDir = tempDataDir(t);
+  const daysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const idle = randomBytes(32).toString('base64url');
+  const active = randomBytes(32).toString('base64url');
+  seedStore(dataDir, {
+    users: [seededUser('u_a', 'Ama'), seededUser('u_b', 'Kwame')],
+    sessions: {
+      [security.hashSessionToken(idle)]: { userId: 'u_a', createdAt: daysAgo(5), lastSeenAt: daysAgo(4) },
+      [security.hashSessionToken(active)]: { userId: 'u_b', createdAt: daysAgo(5), lastSeenAt: daysAgo(1) },
+    },
+    sessionKeyFormat: 'sha256',
+  });
+  const app = await startServer(t, dataDir);
+  assert.equal((await getJson(app.base, '/api/auth', `tmall_session=${idle}`)).user, null, 'idle session still valid');
+  assert.equal((await getJson(app.base, '/api/auth', `tmall_session=${active}`)).user?.name, 'Kwame');
+  await app.stop();
+  const session = JSON.parse(readStore(dataDir)).sessions[security.hashSessionToken(active)];
+  assert.ok(Date.now() - new Date(session.lastSeenAt).getTime() < 60_000, 'visit was not recorded');
+});
+
+test('security log: sign-ins, failures and admin actions are recorded, and tampering is detected', async (t) => {
+  const dataDir = tempDataDir(t);
+  const adminEnv = { ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'long-admin-secret' };
+  let app = await startServer(t, dataDir, adminEnv);
+  const customer = await signUp(app.base, 'Esi', 'esi@example.com');
+  await post(app.base, '/api/auth/login', { email: 'esi@example.com', password: 'not-her-password' });
+  const admin = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  await fetch(`${app.base}/api/admin/products/1`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: admin }, body: JSON.stringify({ stock: 7 }),
+  });
+  assert.equal((await fetch(`${app.base}/api/admin/security-events`, { headers: { Cookie: customer } })).status, 403);
+  const log = await getJson(app.base, '/api/admin/security-events', admin);
+  assert.equal(log.intact, true);
+  assert.deepEqual(log.events.map((e) => e.type), ['admin_stock', 'sign_in', 'sign_in_failed', 'account_created']);
+  assert.equal(log.events[0].to, 7);
+  assert.equal(JSON.stringify(log).includes('not-her-password'), false, 'a password was logged');
+  await app.stop();
+
+  // Quietly rewrite history in the data file: the chain no longer verifies.
+  const store = JSON.parse(readStore(dataDir));
+  store.securityEvents.find((e) => e.type === 'sign_in_failed').email = 'someone-else@example.com';
+  fs.writeFileSync(path.join(dataDir, 'store.json'), JSON.stringify(store));
+  app = await startServer(t, dataDir, adminEnv);
+  const relogin = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const tampered = await getJson(app.base, '/api/admin/security-events', relogin);
+  assert.equal(tampered.intact, false);
+  assert.equal(tampered.brokenAt, 1);
+  await app.stop();
+});
+
+test('security headers, and proxy headers are trusted only with TRUST_PROXY=1', async (t) => {
+  const dataDir = tempDataDir(t);
+  let app = await startServer(t, dataDir);
+  const page = await fetch(`${app.base}/`, { headers: { 'X-Forwarded-Proto': 'https' } });
+  assert.equal(page.headers.get('cross-origin-opener-policy'), 'same-origin');
+  assert.equal(page.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.equal(page.headers.get('x-xss-protection'), '0');
+  assert.equal(page.headers.get('strict-transport-security'), null, 'a faked X-Forwarded-Proto turned on HSTS');
+  // A faked X-Forwarded-For must not dodge the sign-up limit.
+  const fakeIp = (i) => ({ 'Content-Type': 'application/json', 'X-Forwarded-For': `203.0.113.${i}` });
+  const statuses = [];
+  for (let i = 0; i < 6; i += 1) {
+    const response = await fetch(`${app.base}/api/auth/register`, {
+      method: 'POST', headers: fakeIp(i), body: JSON.stringify({ name: `User ${i}`, email: `user${i}@example.com`, password: 'secret12' }),
+    });
+    statuses.push(response.status);
+  }
+  assert.deepEqual(statuses, [201, 201, 201, 201, 201, 429]);
+  await app.stop();
+
+  app = await startServer(t, tempDataDir(t), { TRUST_PROXY: '1' });
+  const proxied = await fetch(`${app.base}/`, { headers: { 'X-Forwarded-Proto': 'https' } });
+  assert.match(proxied.headers.get('strict-transport-security') || '', /max-age=31536000/);
+  const signup = await fetch(`${app.base}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '203.0.113.9' },
+    body: JSON.stringify({ name: 'Adwoa', email: 'adwoa@example.com', password: 'secret12' }),
+  });
+  assert.match(signup.headers.getSetCookie().find((c) => c.startsWith('tmall_session=')), /; Secure/);
+  await app.stop();
+});
+
+test('saved addresses: fields and count are limited', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const cookie = await signUp(app.base, 'Akua', 'akua@example.com');
+  const address = (i, extra = {}) => ({ name: 'Akua', phone: '0240000000', line1: `${i} Ring Road`, city: 'Accra', ...extra });
+  assert.equal((await post(app.base, '/api/addresses', address(0, { line1: 'x'.repeat(121) }), cookie)).status, 400);
+  for (let i = 0; i < 10; i += 1) assert.equal((await post(app.base, '/api/addresses', address(i), cookie)).status, 201);
+  assert.equal((await post(app.base, '/api/addresses', address(10), cookie)).status, 400);
   await app.stop();
 });

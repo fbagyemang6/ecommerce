@@ -798,15 +798,24 @@ async function openProfile() {
       <button class="ghost-btn" data-profile="orders">My Orders</button>
       <button class="ghost-btn" data-profile="wishlist">Favorites</button>
       <button class="ghost-btn" data-profile="reviews">My Reviews</button>
+      <button class="ghost-btn" data-profile="password">Change Password</button>
       <button class="ghost-btn" data-profile="signout">Sign Out</button>
     </div>
+    <form class="checkout-section password-form" id="password-form" hidden>
+      <h4>Change password</h4>
+      <input type="password" name="currentPassword" placeholder="Current password" autocomplete="current-password" required />
+      <input type="password" name="newPassword" placeholder="New password (8+ characters)" autocomplete="new-password" minlength="8" required />
+      <p class="auth-error" id="password-error"></p>
+      <button type="submit" class="cart-btn">Update password</button>
+      <small>Other devices signed in to this account will be signed out.</small>
+    </form>
     <div class="checkout-section"><h4>Loyalty points · ${rewards.points}</h4>
       <div class="rewards-grid">${rewards.rewards.map((r) => `<div class="reward-card"><strong>${r.label}</strong>${r.cost} points<br /><button class="mini-btn" data-redeem="${r.id}">Redeem</button></div>`).join("") || `<p class="cart-empty">No rewards available.</p>`}</div>
       ${myCodes.length ? `<p class="reward-codes">Your coupons (one use each): ${myCodes.map((r) => `<code>${escapeHtml(r.code)}</code> ${escapeHtml(r.label)}`).join(" · ")}</p>` : ""}
     </div>
     <div class="checkout-section"><h4>Saved addresses</h4>
       <div class="address-grid">${addresses.length
-        ? addresses.map((a) => `<div class="address-card">${a.isDefault ? "<b>Default</b>" : ""}<strong>${a.name}</strong> · ${a.phone}<small>${a.line1}</small><small>${a.city} ${a.region} ${a.postal}</small></div>`).join("")
+        ? addresses.map((a) => `<div class="address-card">${a.isDefault ? "<b>Default</b>" : ""}<strong>${escapeHtml(a.name)}</strong> · ${escapeHtml(a.phone)}<small>${escapeHtml(a.line1)}</small><small>${escapeHtml(a.city)} ${escapeHtml(a.region)} ${escapeHtml(a.postal)}</small></div>`).join("")
         : `<p class="cart-empty" style="padding:10px">No addresses saved yet.</p>`}</div>
       <button class="ghost-btn" id="profile-add-address" style="margin-top:8px">+ Add address</button>
     </div>
@@ -1366,6 +1375,23 @@ $("#wishlist-body")?.addEventListener("click", (event) => {
   if (remove) toggleWishlist(remove.dataset.id);
 });
 $("#profile-close")?.addEventListener("click", closeProfile);
+$("#profile-body")?.addEventListener("submit", async (event) => {
+  if (event.target.id !== "password-form") return;
+  event.preventDefault();
+  const form = event.target;
+  const error = $("#password-error");
+  try {
+    await api("/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword: form.currentPassword.value, newPassword: form.newPassword.value }),
+    });
+    form.reset();
+    form.hidden = true;
+    toast("Password updated. Other devices have been signed out.");
+  } catch (err) {
+    if (error) error.textContent = err.message;
+  }
+});
 $("#profile-overlay")?.addEventListener("click", closeProfile);
 $("#profile-body")?.addEventListener("click", async (event) => {
   if (event.target.closest("#profile-signin")) { closeProfile(); openAuth("login"); return; }
@@ -1388,6 +1414,10 @@ $("#profile-body")?.addEventListener("click", async (event) => {
   if (!action) return;
   if (action === "orders") { closeProfile(); openOrders(); }
   if (action === "wishlist") { closeProfile(); setWishlistOpen(true); loadWishlist(); }
+  if (action === "password") {
+    const form = $("#password-form");
+    if (form) { form.hidden = !form.hidden; if (!form.hidden) form.currentPassword.focus(); }
+  }
   if (action === "signout") {
     closeProfile();
     await logout();
