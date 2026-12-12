@@ -468,3 +468,45 @@ test("carts charge today's price, and drop products that were deleted", async (t
   assert.deepEqual([placed.subtotal, placed.items.length], [live.price * 2, 1]);
   await app.stop();
 });
+
+/* ---------- cleanup: admin order routes, cart size ---------- */
+
+test('admin order status: one route answers PATCH (and PUT for older clients), customers are refused', async (t) => {
+  const dataDir = tempDataDir(t);
+  const orders = Array.from({ length: 3 }, (_, i) => ({ id: `TM${i}`, ownerId: 'g_x', items: [], total: 1, status: i ? 'Confirmed' : 'Shipped' }));
+  seedStore(dataDir, { orders });
+  const app = await startServer(t, dataDir, { ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'long-admin-secret' });
+  const admin = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const customer = await signUp(app.base, 'Efua', 'efua@example.com');
+  const setStatus = (method, id, status, cookie) => fetch(`${app.base}/api/admin/orders/${id}`, {
+    method, headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ status }),
+  });
+
+  // The GET that answers is the filtered, limited one
+  const shipped = await getJson(app.base, '/api/admin/orders?status=Shipped&limit=10', admin);
+  assert.deepEqual(shipped.orders.map((o) => o.id), ['TM0']);
+  assert.equal((await setStatus('PATCH', 'TM1', 'Delivered', admin)).status, 200);
+  assert.equal((await setStatus('PUT', 'TM2', 'Cancelled', admin)).status, 200);
+  assert.equal((await setStatus('PATCH', 'TM1', 'Lost', admin)).status, 400);
+  assert.equal((await setStatus('PUT', 'TM1', 'Shipped', customer)).status, 403);
+  assert.equal((await setStatus('PUT', 'TM2', 'Shipped')).status, 401);
+  await app.stop();
+  assert.deepEqual(JSON.parse(readStore(dataDir)).orders.map((o) => o.status), ['Shipped', 'Delivered', 'Cancelled']);
+});
+
+test('a cart holds at most 50 different products', async (t) => {
+  const dataDir = tempDataDir(t);
+  const products = seedProducts();
+  for (let id = 1000; id < 1051; id += 1) products.push({ ...products[0], id, stock: 5 });
+  seedStore(dataDir, { products });
+  const app = await startServer(t, dataDir);
+  const cookie = 'tmall_guest=g_bigcart';
+  for (let id = 1000; id < 1050; id += 1) assert.equal((await post(app.base, '/api/cart', { id }, cookie)).status, 200);
+  const full = await post(app.base, '/api/cart', { id: 1050 }, cookie);
+  assert.equal(full.status, 400);
+  assert.equal((await full.json()).error, 'Your cart can hold up to 50 different products');
+  // More of something already in the cart is still fine
+  assert.equal((await post(app.base, '/api/cart', { id: 1000 }, cookie)).status, 200);
+  assert.equal((await getJson(app.base, '/api/cart', cookie)).items.length, 50);
+  await app.stop();
+});

@@ -387,7 +387,6 @@ function enforceResourceCaps() {
   trimVisualSearches(); // also deletes the trimmed searches' photos
   // Delete old search history (TTL)
   const now = Date.now();
-  const before = store.searchHistory;
   store.searchHistory = Object.fromEntries(
     Object.entries(store.searchHistory).filter(([, entries]) =>
       entries.some((e) => now - new Date(e.createdAt).getTime() < SEARCH_HISTORY_TTL_MS)
@@ -454,11 +453,6 @@ function parseCookies(header) {
     const index = part.indexOf('=');
     return index === -1 ? [part.trim(), ''] : [part.slice(0, index).trim(), part.slice(index + 1).trim()];
   }));
-}
-
-function sanitizeProductField(value, max = 300) {
-  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;').slice(0, max);
 }
 
 function securityHeaders(res) {
@@ -826,7 +820,7 @@ function colorDistance(a, b) {
   return Math.sqrt(0.3 * dr * dr + 0.59 * dg * dg + 0.11 * db * db);
 }
 
-function matchScore(imagePalette, productColors, category, product) {
+function matchScore(imagePalette, category, product) {
   const palette = imagePalette?.length ? imagePalette : ['#cccccc'];
   const distances = palette.map((color) => Math.min(...(product.colors || ['#cccccc']).map((pc) => colorDistance(color, pc))));
   const average = distances.reduce((sum, d) => sum + d, 0) / distances.length;
@@ -954,6 +948,7 @@ async function handleApi(req, res, url) {
     const line = cart.find((item) => item.id === product.id);
     const next = (line ? line.quantity : 0) + quantity;
     if (next > product.stock) return json(res, 400, { error: `Only ${product.stock} left in stock` });
+    if (!line && cart.length >= MAX_CART_LINES) return json(res, 400, { error: `Your cart can hold up to ${MAX_CART_LINES} different products` });
     if (line) line.quantity = next;
     else cart.push({ id: product.id, name: product.name, price: product.price, img: product.img, tag: product.tag, quantity: next });
     saveStore();
@@ -999,7 +994,7 @@ async function handleApi(req, res, url) {
     return json(res, 200, { orders, count: orders.length });
   }
 
-  if (resource === 'admin' && rawId === 'orders' && sub && method === 'PATCH') {
+  if (resource === 'admin' && rawId === 'orders' && sub && (method === 'PATCH' || method === 'PUT')) {
     if (!requireAdmin(ctx)) return json(res, ctx.user ? 403 : 401, { error: 'Admin access required' });
     const body = await readBody(req);
     const status = String(body.status || '');
@@ -1127,7 +1122,7 @@ async function handleApi(req, res, url) {
     const palette = Array.isArray(body.palette) ? body.palette.slice(0, 5).map(String) : [];
     const category = String(body.category || '');
     const matches = store.products
-      .map((p) => ({ ...p, score: matchScore(palette, p.colors, category, p) }))
+      .map((p) => ({ ...p, score: matchScore(palette, category, p) }))
       .sort((a, b) => b.score - a.score)
       .slice(0, 8)
       .map(({ score, ...product }) => ({ score, ...product }));
@@ -1485,23 +1480,6 @@ async function handleApi(req, res, url) {
     if (Array.isArray(body.colors)) store.products[index].colors = body.colors.slice(0, 3).map(String);
     saveStore();
     return json(res, 200, decorate(store.products[index]));
-  }
-
-  if (resource === 'admin' && rawId === 'orders' && method === 'GET') {
-    return json(res, 200, { orders: store.orders });
-  }
-
-  if (resource === 'admin' && rawId === 'orders' && sub && method === 'PUT') {
-    const order = store.orders.find((o) => o.id === sub);
-    if (!order) return json(res, 404, { error: 'Order not found' });
-    const body = await readBody(req);
-    const status = String(body.status || '').trim();
-    if (!ORDER_STATUSES.has(status)) {
-      return json(res, 400, { error: `Status must be one of: ${[...ORDER_STATUSES].join(', ')}` });
-    }
-    order.status = status;
-    saveStore();
-    return json(res, 200, order);
   }
 
   if (resource === 'admin' && rawId === 'users' && method === 'GET') {

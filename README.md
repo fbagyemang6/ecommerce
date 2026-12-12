@@ -27,7 +27,7 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 - **Browse** 28 products on the homepage, with search and price filters.
 - **Explore Global Finds** — a full catalog view with country chips, origin/category filters, sorting, and brand info.
 - **Sign in / register** — password hashing (scrypt) and cookie sessions. Your guest cart and orders merge into your account when you sign in.
-- **Cart** — add items, change quantities with +/− buttons, remove items, and see live totals and free-shipping progress. Stock is enforced.
+- **Cart** — add items, change quantities with +/− buttons, remove items, and see live totals and free-shipping progress. Stock is enforced, and a cart holds up to 50 different products.
 - **Checkout** — places an order, reduces stock, clears the cart, and shows it in **Order History** (top bar). Free shipping over ¥200, otherwise ¥10. Items are always charged at the current price, even if it changed after they were added to the cart.
 - **Find Similar** — upload or drop a photo (or click "Find similar" on any product). The browser extracts its dominant colours, the server matches them against product palettes and returns ranked matches with a match percentage. The browser resizes photos (longest side 800 px) before uploading. The server keeps the 500 most recent searches and deletes older photos along with their searches.
 - **Product details** — click any product card for a larger image, description, brand, origin, stock, colour swatches, star rating, reviews, and one-click "Find similar".
@@ -78,7 +78,7 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | `GET` / `POST` | `/api/admin/products` | List / create products (admin only) |
 | `PUT` / `DELETE` | `/api/admin/products/:id` | Update / delete product (admin only) |
 | `GET` | `/api/admin/orders?limit=&status=` | Admin only: list recent orders, optionally filtered by status (up to 100) |
-| `PATCH` | `/api/admin/orders/:orderId` | Admin only: set `{ status }` to Confirmed, Processing, Shipped, Delivered, or Cancelled |
+| `PATCH` | `/api/admin/orders/:orderId` | Admin only: set `{ status }` to Confirmed, Processing, Shipped, Delivered, or Cancelled (`PUT` also accepted) |
 | `PATCH` | `/api/admin/products/:id` | Admin only: set `{ stock }` to a whole number from 0 to 1,000,000 |
 | `GET` | `/api/admin/users` | All users (admin only) |
 
