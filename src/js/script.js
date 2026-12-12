@@ -93,6 +93,20 @@ async function api(path, options = {}) {
   return data;
 }
 
+// Decides what a failed API call means. Only an unreachable server switches the shop to offline
+// mode (built-in products, a cart kept in this browser). If the server answered with an error,
+// the shop stays online and shows the message, so a single refused request can't silently move
+// the shopper's cart and favorites out of their account. Returns true when the caller should
+// use its offline fallback.
+function apiFailed(error, { quiet = false } = {}) {
+  if (!error?.status) {
+    useApi = false;
+    return true;
+  }
+  if (!quiet) toast(error.message);
+  return false;
+}
+
 let toastTimer;
 function toast(message) {
   const element = $("#toast");
@@ -214,8 +228,8 @@ function applyFilters() {
         productOffset = 0; // reset pagination
         renderHome(data.products);
       })
-      .catch(() => {
-        useApi = false;
+      .catch((error) => {
+        apiFailed(error, { quiet: true });
         renderHome(homeFallback(term, filter));
       });
   } else {
@@ -303,7 +317,10 @@ function saveLocalCart() {
 async function loadCart() {
   if (useApi) {
     try { renderCart(await api("/cart")); return; }
-    catch (error) { apiStartupError = error.message; useApi = false; }
+    catch (error) {
+      apiStartupError = error.message;
+      if (!apiFailed(error)) return; // keep showing the cart we have
+    }
   }
   renderCart(localCartSummary());
 }
@@ -426,7 +443,7 @@ async function openOrders() {
   setOrdersOpen(true);
   if (useApi) {
     try { renderOrders((await api("/orders")).orders); return; }
-    catch { useApi = false; }
+    catch (error) { if (!apiFailed(error)) return; }
   }
   renderOrders(localOrders);
 }
@@ -545,7 +562,7 @@ function refreshWishButtons() {
 async function loadWishlistIds() {
   if (useApi) {
     try { wishlistIds = (await api("/wishlist")).ids; }
-    catch { useApi = false; }
+    catch (error) { if (!apiFailed(error, { quiet: true })) return; }
   }
   localStorage.setItem("tmallWishlist", JSON.stringify(wishlistIds));
   refreshWishButtons();
@@ -559,7 +576,7 @@ async function toggleWishlist(id) {
       const data = await api("/wishlist", { method: "POST", body: JSON.stringify({ id: pid }) });
       wishlistIds = data.ids;
       saved = data.saved;
-    } catch { useApi = false; }
+    } catch (error) { if (!apiFailed(error)) return; }
   }
   if (!useApi) {
     const index = wishlistIds.indexOf(pid);
@@ -582,7 +599,7 @@ async function loadWishlist() {
   if (!body) return;
   let items = [];
   if (useApi) {
-    try { items = (await api("/wishlist")).products; } catch { useApi = false; }
+    try { items = (await api("/wishlist")).products; } catch (error) { if (!apiFailed(error)) return; }
   }
   if (!items.length && !useApi) items = wishlistIds.map((pid) => products.find((p) => p.id === pid)).filter(Boolean);
   const count = $("#wish-count");
@@ -614,7 +631,7 @@ async function recordRecent(id) {
 async function loadRecent() {
   let items = [];
   if (useApi) {
-    try { items = (await api("/recently-viewed")).products; } catch { useApi = false; }
+    try { items = (await api("/recently-viewed")).products; } catch (error) { apiFailed(error, { quiet: true }); }
   }
   if (!items.length) items = localRecent.map((pid) => products.find((p) => p.id === pid)).filter(Boolean);
   const section = $("#recent-section");
@@ -625,7 +642,7 @@ async function loadRecent() {
 async function loadRecommendations() {
   let items = [];
   if (useApi) {
-    try { items = (await api("/recommendations?limit=10")).products; } catch { useApi = false; }
+    try { items = (await api("/recommendations?limit=10")).products; } catch (error) { apiFailed(error, { quiet: true }); }
   }
   if (!items.length) {
     items = products.slice().sort((a, b) => (b.rating || 0) - (a.rating || 0))
@@ -721,7 +738,7 @@ async function loadSuggestions() {
       const data = await api(`/suggestions?q=${encodeURIComponent(query)}`);
       renderSuggestions([...data.suggestions, ...data.trending]);
       return;
-    } catch { useApi = false; }
+    } catch (error) { apiFailed(error, { quiet: true }); }
   }
   const pool = [...facets.categories, ...facets.origins, ...facets.brands, ...new Set(products.map((p) => p.name))];
   renderSuggestions(pool.filter((t) => !query || t.toLowerCase().includes(query.toLowerCase())).slice(0, 8).map((term) => ({ term })));
@@ -753,7 +770,12 @@ async function openProfile() {
   let addresses = [];
   if (useApi) {
     try { [data, rewards, addresses] = await Promise.all([api("/profile"), api("/rewards"), api("/addresses").then((r) => r.addresses)]); }
-    catch { useApi = false; }
+    catch (error) {
+      if (!apiFailed(error, { quiet: true })) {
+        body.innerHTML = `<p class="cart-empty">${escapeHtml(error.message)}</p>`;
+        return;
+      }
+    }
   }
   if (!data) {
     data = { stats: { orders: localOrders.length, spent: localOrders.reduce((s, o) => s + o.total, 0), wishlist: wishlistIds.length, reviews: 0, visualSearches: 0, points: 0 }, reviews: [] };
@@ -870,7 +892,7 @@ async function loadCheckout() {
       if (!checkoutState.addressId || !addresses.some((a) => a.id === checkoutState.addressId)) {
         checkoutState.addressId = data.defaultId;
       }
-    } catch { useApi = false; }
+    } catch (error) { apiFailed(error); }
   }
   const count = cartItems.reduce((sum, item) => sum + item.quantity, 0);
   const subtotal = cartItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
@@ -1037,7 +1059,7 @@ async function loadGlobal() {
     try {
       const data = await api(`/products?${globalQuery()}`);
       items = data.products;
-    } catch { useApi = false; }
+    } catch (error) { apiFailed(error, { quiet: true }); }
   }
   if (!items) {
     const params = new URLSearchParams(globalQuery());
@@ -1178,8 +1200,8 @@ async function handleVisualFile(file) {
         loadRecentSearches();
         return;
       } catch (error) {
-        if (error.status) throw error; // e.g. too many photo searches: show the server's message
-        useApi = false; // server unreachable: match colours locally instead
+        if (error.status) throw error; // e.g. too many photo searches: shown by the catch below
+        apiFailed(error); // server unreachable: match colours locally instead
       }
     }
     const scored = products.map((p) => ({ ...p, score: localScore(features.palette, p, category) })).sort((a, b) => b.score - a.score).slice(0, 8);
