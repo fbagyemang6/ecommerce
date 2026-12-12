@@ -100,3 +100,39 @@ test('refuses to decrypt with a missing or wrong key, or after tampering', () =>
   assert.throws(() => security.decryptStore({ ...envelope, tag: randomBytes(16).toString('base64') }, key), /integrity/);
   assert.throws(() => security.decryptStore({ ...envelope, tag: envelope.tag.slice(0, 8) }, key), /integrity/);
 });
+
+test('decrypts with the previous key during a rotation, and names the problem otherwise', () => {
+  const oldKey = randomBytes(32);
+  const newKey = randomBytes(32);
+  const envelope = JSON.parse(security.encryptStore('{"a":1}', oldKey));
+  assert.equal(security.decryptStore(envelope, [newKey, oldKey]), '{"a":1}');
+  assert.throws(() => security.decryptStore(envelope, [newKey]), /STORE_ENCRYPTION_KEY is not the key/);
+  assert.throws(() => security.decryptStore(envelope, [newKey, randomBytes(32)]), /Neither/);
+});
+
+test('password policy: length, common passwords, repetition, and the account owner\'s own details', () => {
+  assert.match(security.passwordProblem('abc123'), /at least 8/);
+  assert.match(security.passwordProblem('Password123'), /too common/);
+  assert.match(security.passwordProblem('zzzzzzzzzz'), /repetitive/);
+  assert.match(security.passwordProblem('kwame-2026!', { email: 'kwame@example.com' }), /name or email/);
+  assert.equal(security.passwordProblem('blue-river-42', { email: 'kwame@example.com', name: 'Kwame' }), null);
+});
+
+test('security log chain: any edit, removal or reordering is detected', () => {
+  const key = security.auditKey(randomBytes(32));
+  const build = () => ['sign_in', 'sign_in_failed', 'admin_stock', 'sign_out']
+    .reduce((log, type, i) => [...log, security.sealEvent(log, { at: `t${i}`, type }, key)], []);
+  assert.deepEqual(security.verifyEventChain(build(), key), { intact: true, brokenAt: null });
+
+  const edited = build(); edited[2].type = 'nothing_happened';
+  assert.equal(security.verifyEventChain(edited, key).brokenAt, 2);
+  const removed = build(); removed.splice(1, 1);
+  assert.equal(security.verifyEventChain(removed, key).brokenAt, 1);
+  const swapped = build(); [swapped[1], swapped[2]] = [swapped[2], swapped[1]];
+  assert.equal(security.verifyEventChain(swapped, key).intact, false);
+  // Trimming the oldest entries (the size cap) is not tampering.
+  assert.equal(security.verifyEventChain(build().slice(2), key).intact, true);
+  // Without the key, a forger cannot produce a chain that verifies.
+  const forged = build().reduce((log, e) => [...log, security.sealEvent(log, { at: e.at, type: e.type }, security.auditKey(randomBytes(32)))], []);
+  assert.equal(security.verifyEventChain(forged, key).intact, false);
+});

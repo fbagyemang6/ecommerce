@@ -20,7 +20,16 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
 const SEED_FILE = path.join(ROOT, 'data', 'products.json');
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000; // PORT=0 picks any free port
-const SESSION_AGE = 60 * 60 * 24 * 7; // 7 days
+const SESSION_AGE = 60 * 60 * 24 * 7; // 7 days: hard limit, whatever the activity
+const SESSION_IDLE_MS = 3 * 24 * 60 * 60 * 1000; // signed out after 3 days without a visit
+const SESSION_TOUCH_MS = 10 * 60 * 1000; // record activity at most every 10 minutes (fewer saves)
+// Set TRUST_PROXY=1 only when the server sits behind exactly one reverse proxy (Nginx, Render...).
+// Then the visitor's address and https are read from X-Forwarded-For / X-Forwarded-Proto,
+// which anyone could fake if the server were reachable directly.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const MAX_SECURITY_EVENTS = 2000;
+const MAX_ADDRESSES = 10;
+const ADDRESS_FIELD_MAX = 120;
 const MAX_PASSWORD_LEN = 256; // security: avoid scrypt DoS via long passwords
 // Coupon rules. Only `public` codes can be typed as-is, and each account may use one once.
 // The others exist only as personal single-use codes bought with loyalty points (see REWARDS).
@@ -88,12 +97,18 @@ const MIME = {
 
 // Optional encryption at rest (AES-256-GCM). Parsed at startup; see loadStore() for errors.
 let STORE_KEY = null;
+// During a key rotation, the old key: the store is read with it and rewritten with the new one
+// at startup, after which STORE_ENCRYPTION_KEY_PREVIOUS can be removed.
+let STORE_PREVIOUS_KEY = null;
+let AUDIT_KEY = null;
 
 // Reads store.json, decrypting it when it was saved encrypted. A plaintext file is accepted
 // even when a key is set: it is encrypted at the next save, which migrates it in place.
 function readStoreFile() {
   const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
-  return security.isEncryptedStore(parsed) ? JSON.parse(security.decryptStore(parsed, STORE_KEY)) : parsed;
+  return security.isEncryptedStore(parsed)
+    ? JSON.parse(security.decryptStore(parsed, [STORE_KEY, STORE_PREVIOUS_KEY]))
+    : parsed;
 }
 
 // Session keys used to be the raw cookie tokens. Re-key them by SHA-256 once, so existing
@@ -150,6 +165,9 @@ function migrateCommerceData(data) {
 
 function loadStore() {
   STORE_KEY = security.parseEncryptionKey(process.env.STORE_ENCRYPTION_KEY);
+  STORE_PREVIOUS_KEY = security.parseEncryptionKey(process.env.STORE_ENCRYPTION_KEY_PREVIOUS);
+  if (STORE_PREVIOUS_KEY && !STORE_KEY) throw new Error('STORE_ENCRYPTION_KEY_PREVIOUS needs STORE_ENCRYPTION_KEY (the new key) as well');
+  AUDIT_KEY = security.auditKey(STORE_KEY);
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   if (fs.existsSync(STORE_FILE)) {
     const saved = readStoreFile();
@@ -170,6 +188,7 @@ function loadStore() {
     saved.points = saved.points || {};
     saved.redemptions = saved.redemptions || {};
     saved.users = saved.users || [];
+    saved.securityEvents = saved.securityEvents || [];
     migrateCommerceData(saved);
     migrateSessionKeys(saved);
     configureAdmin(saved);
@@ -189,6 +208,7 @@ function loadStore() {
     addresses: {},
     points: {},
     redemptions: {},
+    securityEvents: [],
     sessionKeyFormat: 'sha256',
   };
   migrateCommerceData(fresh); // adds coupon rules and the empty couponUses map
@@ -310,7 +330,16 @@ const DUMMY_PASSWORD_HASH = security.hashPasswordSync(randomBytes(16).toString('
 const actionCounters = new Map(); // key -> { count, resetAt }
 
 function clientIp(req) {
+  if (TRUST_PROXY) {
+    // The proxy appends the address it saw, so the LAST entry is the one we can trust.
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',').map((part) => part.trim()).filter(Boolean);
+    if (forwarded.length) return forwarded[forwarded.length - 1];
+  }
   return req.socket.remoteAddress || 'unknown';
+}
+
+function isHttps(req) {
+  return Boolean(req.socket.encrypted) || (TRUST_PROXY && req.headers['x-forwarded-proto'] === 'https');
 }
 
 // Fixed-window counter. Counts the action and returns 0 if it may go ahead,
@@ -411,7 +440,7 @@ setInterval(() => {
   const now = Date.now();
   let expired = 0;
   for (const [key, session] of Object.entries(store.sessions)) {
-    if (!session.createdAt || now - new Date(session.createdAt).getTime() >= SESSION_AGE * 1000) {
+    if (!sessionIsLive(session, now)) {
       delete store.sessions[key];
       expired += 1;
     }
@@ -458,7 +487,11 @@ function parseCookies(header) {
 function securityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
+  // '0' is current advice: the old XSS auditor could itself be abused; the CSP below protects instead.
+  res.setHeader('X-XSS-Protection', '0');
+  // Isolate the page from other windows and stop other sites embedding our responses.
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   // No 'strict-dynamic' here: without a nonce it makes browsers ignore 'self' and block js/script.js.
@@ -467,20 +500,30 @@ function securityHeaders(res) {
   if (origin !== '*' && typeof origin === 'string') res.setHeader('Vary', 'Origin');
 }
 
+// A session ends 7 days after sign-in, or after 3 days without any visit, whichever comes first.
+function sessionIsLive(session, now = Date.now()) {
+  if (!session.createdAt) return false;
+  const age = now - new Date(session.createdAt).getTime();
+  const idle = now - new Date(session.lastSeenAt || session.createdAt).getTime();
+  return age < SESSION_AGE * 1000 && idle < SESSION_IDLE_MS;
+}
+
 function context(req, res) {
   const cookies = parseCookies(req.headers.cookie || '');
   // Sessions are stored under the SHA-256 of the cookie token, never the token itself.
   const sessionKey = cookies.tmall_session ? security.hashSessionToken(cookies.tmall_session) : null;
   const rawSession = sessionKey ? store.sessions[sessionKey] : null;
-  const session = rawSession && rawSession.createdAt && (Date.now() - new Date(rawSession.createdAt).getTime() < SESSION_AGE * 1000)
-    ? rawSession
-    : null;
+  const session = rawSession && sessionIsLive(rawSession) ? rawSession : null;
   if (rawSession && !session) {
     // Expire stale session proactively
     delete store.sessions[sessionKey];
     saveStore();
   }
   const user = session ? usersById.get(session.userId) || null : null;
+  if (session && Date.now() - new Date(session.lastSeenAt || session.createdAt).getTime() > SESSION_TOUCH_MS) {
+    session.lastSeenAt = new Date().toISOString();
+    saveStore();
+  }
   let guestId = cookies.tmall_guest;
   if (!guestId) {
     guestId = `g_${randomBytes(10).toString('hex')}`;
@@ -491,13 +534,13 @@ function context(req, res) {
 
 // Browsers send Origin even on same-origin POST/PUT/DELETE, so the page's own
 // address (taken from the Host header it used to reach us) must always pass.
-// '; Secure' when the site is served over HTTPS (directly in production, or via a proxy).
+// '; Secure' when the site is served over HTTPS (directly, in production, or via a trusted proxy).
 function secureFlag(req) {
-  return process.env.NODE_ENV === 'production' || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  return process.env.NODE_ENV === 'production' || isHttps(req) ? '; Secure' : '';
 }
 
 function isAllowedOrigin(req, origin) {
-  const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+  const proto = isHttps(req) ? 'https' : 'http';
   return origin === `${proto}://${req.headers.host}` || ALLOWED_ORIGINS.has(origin);
 }
 
@@ -549,8 +592,23 @@ function startSession(res, req, user) {
   // Session rotation on sign-in (S6): drop this user's older sessions
   Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
   const token = security.newSessionToken();
-  store.sessions[security.hashSessionToken(token)] = { userId: user.id, createdAt: new Date().toISOString() };
+  const now = new Date().toISOString();
+  store.sessions[security.hashSessionToken(token)] = { userId: user.id, createdAt: now, lastSeenAt: now };
   addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
+}
+
+/* ---------- security event log ---------- */
+
+// Records sign-ins, lockouts, password changes and admin actions. Each entry is chained to the
+// previous one with an HMAC (see lib/security.js), so tampering with the log is detectable.
+// Emails are kept, passwords and tokens never are.
+function logSecurityEvent(req, type, details = {}) {
+  const event = { at: new Date().toISOString(), type, ip: clientIp(req), ...details };
+  store.securityEvents.push(security.sealEvent(store.securityEvents, event, AUDIT_KEY));
+  if (store.securityEvents.length > MAX_SECURITY_EVENTS) {
+    store.securityEvents.splice(0, store.securityEvents.length - MAX_SECURITY_EVENTS);
+  }
+  saveStore();
 }
 
 /* ---------- login throttling ---------- */
@@ -852,7 +910,9 @@ async function handleApi(req, res, url) {
     const cleanPassword = String(password || '');
     if (cleanName.length < 2 || cleanName.length > 40) return json(res, 400, { error: 'Name must be 2–40 characters' });
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return json(res, 400, { error: 'Enter a valid email address' });
-    if (cleanPassword.length < 6 || cleanPassword.length > MAX_PASSWORD_LEN) return json(res, 400, { error: 'Password must be 6–256 characters' });
+    if (cleanPassword.length > MAX_PASSWORD_LEN) return json(res, 400, { error: `Password must be at most ${MAX_PASSWORD_LEN} characters` });
+    const weak = security.passwordProblem(cleanPassword, { email: cleanEmail, name: cleanName });
+    if (weak) return json(res, 400, { error: weak });
     if (store.users.some((u) => u.email === cleanEmail)) return json(res, 409, { error: 'That email is already in use' });
     // Counted before hashing, so typos don't use up the allowance but parallel bursts can't exceed it.
     const signupWait = takeActionSlot(`signup:${clientIp(req)}`, SIGNUP_LIMIT);
@@ -872,6 +932,7 @@ async function handleApi(req, res, url) {
     usersById.set(user.id, user);
     mergeGuestInto(user, ctx);
     startSession(res, req, user);
+    logSecurityEvent(req, 'account_created', { userId: user.id, email: cleanEmail });
     saveStore();
     return json(res, 201, { user: publicUser(user) });
   }
@@ -885,6 +946,7 @@ async function handleApi(req, res, url) {
     const waitMs = loginLockRemaining(throttleKeys);
     if (waitMs > 0) {
       const seconds = Math.ceil(waitMs / 1000);
+      logSecurityEvent(req, 'sign_in_blocked', { email: cleanEmail.slice(0, 120), retryAfter: seconds });
       return json(res, 429, { error: `Too many sign-in attempts. Try again in ${seconds}s.`, retryAfter: seconds }, { 'Retry-After': String(seconds) });
     }
     recordLoginAttempt(throttleKeys);
@@ -895,6 +957,7 @@ async function handleApi(req, res, url) {
     const passwordOk = cleanPassword.length <= MAX_PASSWORD_LEN
       && await security.verifyPassword(cleanPassword, user ? user.passwordHash : DUMMY_PASSWORD_HASH);
     if (!user || !passwordOk) {
+      logSecurityEvent(req, 'sign_in_failed', { email: cleanEmail.slice(0, 120), knownAccount: Boolean(user) });
       return json(res, 401, { error: 'Incorrect email or password' });
     }
     clearLoginAttempts(throttleKeys);
@@ -908,14 +971,49 @@ async function handleApi(req, res, url) {
 
     startSession(res, req, user);
     mergeGuestInto(user, ctx);
+    logSecurityEvent(req, 'sign_in', { userId: user.id, email: user.email });
     saveStore();
     return json(res, 200, { user: publicUser(user), cart: getCart(`u_${user.id}`).length });
+  }
+
+  // Change password: needs the current one, applies the new-password policy, and signs out
+  // every other device by replacing all of this user's sessions with a fresh one.
+  if (resource === 'auth' && rawId === 'password' && method === 'POST') {
+    if (!ctx.user) return json(res, 401, { error: 'Sign in to change your password' });
+    const { currentPassword, newPassword } = await readBody(req);
+    const current = String(currentPassword || '');
+    const next = String(newPassword || '');
+    // Shares the sign-in lockout, so this route can't be used to guess the current password.
+    const throttleKeys = loginThrottleKeys(ctx.user.email, clientIp(req));
+    const waitMs = loginLockRemaining(throttleKeys);
+    if (waitMs > 0) {
+      const seconds = Math.ceil(waitMs / 1000);
+      return json(res, 429, { error: `Too many attempts. Try again in ${seconds}s.`, retryAfter: seconds }, { 'Retry-After': String(seconds) });
+    }
+    recordLoginAttempt(throttleKeys);
+    const ok = current.length <= MAX_PASSWORD_LEN && await security.verifyPassword(current, ctx.user.passwordHash);
+    if (!ok) {
+      logSecurityEvent(req, 'password_change_failed', { userId: ctx.user.id });
+      return json(res, 401, { error: 'Your current password is incorrect' });
+    }
+    clearLoginAttempts(throttleKeys);
+    if (next.length > MAX_PASSWORD_LEN) return json(res, 400, { error: `Password must be at most ${MAX_PASSWORD_LEN} characters` });
+    const weak = security.passwordProblem(next, { email: ctx.user.email, name: ctx.user.name });
+    if (weak) return json(res, 400, { error: weak });
+    if (next === current) return json(res, 400, { error: 'Choose a password different from your current one' });
+    const user = ctx.user;
+    user.passwordHash = await security.hashPassword(next);
+    user.passwordChangedAt = new Date().toISOString();
+    startSession(res, req, user); // drops every session of this user, then issues a new one
+    logSecurityEvent(req, 'password_changed', { userId: user.id });
+    saveStore();
+    return json(res, 200, { ok: true });
   }
 
   if (resource === 'auth' && rawId === 'logout' && method === 'POST') {
     if (ctx.sessionKey) {
       delete store.sessions[ctx.sessionKey];
-      saveStore();
+      logSecurityEvent(req, 'sign_out', { userId: ctx.user?.id });
     }
     addCookie(res, `tmall_session=; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=0`);
     return json(res, 200, { ok: true });
@@ -1003,8 +1101,9 @@ async function handleApi(req, res, url) {
     }
     const order = store.orders.find((candidate) => candidate.id === sub);
     if (!order) return json(res, 404, { error: 'Order not found' });
+    const from = order.status;
     order.status = status;
-    saveStore();
+    logSecurityEvent(req, 'admin_order_status', { userId: ctx.user.id, orderId: order.id, from, to: status });
     return json(res, 200, order);
   }
 
@@ -1017,8 +1116,9 @@ async function handleApi(req, res, url) {
     if (!Number.isSafeInteger(body.stock) || body.stock < 0 || body.stock > 1_000_000) {
       return json(res, 400, { error: 'Stock must be a whole number from 0 to 1,000,000' });
     }
+    const from = product.stock;
     product.stock = body.stock;
-    saveStore();
+    logSecurityEvent(req, 'admin_stock', { userId: ctx.user.id, productId, from, to: body.stock });
     return json(res, 200, { product });
   }
 
@@ -1338,7 +1438,11 @@ async function handleApi(req, res, url) {
     if (!address.name || !address.phone || !address.line1) {
       return json(res, 400, { error: 'Name, phone and street address are required' });
     }
+    if (['name', 'phone', 'line1', 'line2', 'city', 'region', 'postal'].some((field) => address[field].length > ADDRESS_FIELD_MAX)) {
+      return json(res, 400, { error: `Each address field can be at most ${ADDRESS_FIELD_MAX} characters` });
+    }
     const addresses = addressesFor(ctx.ownerId);
+    if (addresses.length >= MAX_ADDRESSES) return json(res, 400, { error: `You can save up to ${MAX_ADDRESSES} addresses` });
     if (address.isDefault || !addresses.length) addresses.forEach((a) => { a.isDefault = false; });
     if (!addresses.length) address.isDefault = true;
     addresses.push(address);
@@ -1455,6 +1559,7 @@ async function handleApi(req, res, url) {
     store.products.unshift(product);
     productsIndex.set(product.id, product);
     saveStore();
+    logSecurityEvent(req, 'admin_product_created', { userId: ctx.user.id, productId: product.id });
     return json(res, 201, decorate(product));
   }
 
@@ -1466,7 +1571,7 @@ async function handleApi(req, res, url) {
       store.products.splice(index, 1);
       productsIndex.delete(targetId);
       reviewStatsMap.delete(targetId);
-      saveStore();
+      logSecurityEvent(req, 'admin_product_deleted', { userId: ctx.user.id, productId: targetId });
       return json(res, 200, { ok: true });
     }
     const body = await readBody(req);
@@ -1478,8 +1583,19 @@ async function handleApi(req, res, url) {
     if (body.new !== undefined) store.products[index].new = Boolean(body.new);
     if (body.global !== undefined) store.products[index].global = Boolean(body.global);
     if (Array.isArray(body.colors)) store.products[index].colors = body.colors.slice(0, 3).map(String);
-    saveStore();
+    logSecurityEvent(req, 'admin_product_updated', { userId: ctx.user.id, productId: targetId });
     return json(res, 200, decorate(store.products[index]));
+  }
+
+  if (resource === 'admin' && rawId === 'security-events' && method === 'GET') {
+    const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 100, 1), 500);
+    const { intact, brokenAt } = security.verifyEventChain(store.securityEvents, AUDIT_KEY);
+    return json(res, 200, {
+      intact,
+      brokenAt,
+      total: store.securityEvents.length,
+      events: store.securityEvents.slice(-limit).reverse().map(({ prev, mac, ...event }) => event),
+    });
   }
 
   if (resource === 'admin' && rawId === 'users' && method === 'GET') {
@@ -1581,6 +1697,8 @@ const server = http.createServer((req, res) => {
   res.once('finish', release);
   res.once('close', release);
 
+  // Over HTTPS, tell browsers to refuse plain HTTP for this site for a year.
+  if (isHttps(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   // Security: refuse other sites before doing any work. No Origin header means a
   // same-origin GET or a non-browser client such as curl.

@@ -48,9 +48,10 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | --- | --- | --- |
 | `GET` | `/api/products?search=&category=&origin=&brand=&global=&sort=&filter=` | Product list + facets |
 | `GET` | `/api/products/:id` | Single product |
-| `POST` | `/api/auth/register` | `{ name, email, password }` |
+| `POST` | `/api/auth/register` | `{ name, email, password }` (password: 8+ characters, not a common one) |
 | `POST` | `/api/auth/login` | `{ email, password }` |
 | `POST` | `/api/auth/logout` | End session |
+| `POST` | `/api/auth/password` | `{ currentPassword, newPassword }`; signs out other devices |
 | `GET` | `/api/auth` | Current user (or null) |
 | `GET` | `/api/cart` | Cart with `items`, `count`, `subtotal` |
 | `POST` | `/api/cart` | Add `{ id, quantity? }` |
@@ -81,6 +82,7 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | `PATCH` | `/api/admin/orders/:orderId` | Admin only: set `{ status }` to Confirmed, Processing, Shipped, Delivered, or Cancelled (`PUT` also accepted) |
 | `PATCH` | `/api/admin/products/:id` | Admin only: set `{ stock }` to a whole number from 0 to 1,000,000 |
 | `GET` | `/api/admin/users` | All users (admin only) |
+| `GET` | `/api/admin/security-events?limit=` | Security log, newest first, with `intact` (admin only) |
 
 ## Data
 
@@ -96,9 +98,12 @@ Changes are saved within 1.5 seconds, in the background, and always on shutdown 
 
 - **Only the storefront is served**: `/index.html`, `/src/…` and `/uploads/…`. The data file, server code and anything else return 404.
 - **Passwords** are hashed with scrypt (N=2^14, r=8, p=5, as recommended by OWASP) off the main thread. Hashes from older versions keep working and are upgraded automatically at the next sign-in.
-- **Sessions**: the cookie holds a 256-bit random token; `store.json` keeps only its SHA-256, so a copy of the file can't be used to sign in. Expired sessions are removed automatically.
+- **New passwords** need 8+ characters and are refused if they are among the most common passwords, too repetitive, or contain the account's name or email (NIST SP 800-63B). Existing accounts are not affected until they change their password.
+- **Sessions**: the cookie holds a 256-bit random token; `store.json` keeps only its SHA-256, so a copy of the file can't be used to sign in. A session ends 7 days after sign-in or after 3 days without a visit. Changing the password signs out every other device.
+- **Security log**: sign-ins, failed and blocked attempts, password changes and admin changes (order status, stock, products) are recorded with time and IP, never passwords. Each entry carries an HMAC over the one before it, so editing, deleting or reordering entries is detected (`intact: false` in `/api/admin/security-events`). With `STORE_ENCRYPTION_KEY` set, the HMAC key is derived from it (HKDF), so the log can't be re-forged without the key. The newest 2,000 entries are kept.
+- **Headers**: a strict Content-Security-Policy, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY`, and over HTTPS `Strict-Transport-Security` for one year.
 - **Sign-in throttling**: 5 free attempts, then waits of 2 s, 4 s, 8 s … up to 15 minutes (per email+IP and per IP).
-- **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. Behind a proxy every visitor shares the proxy's IP, so read the real address from `X-Forwarded-For` before deploying that way.
+- **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. Behind one reverse proxy (Nginx, Render…), start with `TRUST_PROXY=1` so the visitor's address and HTTPS are read from `X-Forwarded-For` / `X-Forwarded-Proto`. Without it those headers are ignored, because anyone could fake them.
 - **Uploads** must really be PNG, JPG or WebP images (their first bytes are checked), under 2 MB.
 - **Encryption at rest (optional)**: set `STORE_ENCRYPTION_KEY` to encrypt `store.json` with AES-256-GCM, which also detects tampering. An existing unencrypted file is encrypted on the next save.
 
@@ -109,3 +114,5 @@ STORE_ENCRYPTION_KEY='<that key>' npm start
 ```
 
 The server refuses to start (with a clear message) if the file is encrypted and the key is missing or wrong. Uploaded images are not encrypted.
+
+**Rotating the key**: start once with the new key in `STORE_ENCRYPTION_KEY` and the old one in `STORE_ENCRYPTION_KEY_PREVIOUS`. The file is re-encrypted with the new key at startup; after that, remove the old key.
