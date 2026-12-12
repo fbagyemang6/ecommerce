@@ -28,18 +28,18 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 - **Explore Global Finds** — a full catalog view with country chips, origin/category filters, sorting, and brand info.
 - **Sign in / register** — password hashing (scrypt) and cookie sessions. Your guest cart and orders merge into your account when you sign in.
 - **Cart** — add items, change quantities with +/− buttons, remove items, and see live totals and free-shipping progress. Stock is enforced.
-- **Checkout** — places an order, reduces stock, clears the cart, and shows it in **Order History** (top bar). Free shipping over ¥200, otherwise ¥10.
-- **Find Similar** — upload or drop a photo (or click "Find similar" on any product). The browser extracts its dominant colours, the server matches them against product palettes and returns ranked matches with a match percentage. Uploads are saved locally and your recent searches are shown in Global Finds.
+- **Checkout** — places an order, reduces stock, clears the cart, and shows it in **Order History** (top bar). Free shipping over ¥200, otherwise ¥10. Items are always charged at the current price, even if it changed after they were added to the cart.
+- **Find Similar** — upload or drop a photo (or click "Find similar" on any product). The browser extracts its dominant colours, the server matches them against product palettes and returns ranked matches with a match percentage. The browser resizes photos (longest side 800 px) before uploading. The server keeps the 500 most recent searches and deletes older photos along with their searches.
 - **Product details** — click any product card for a larger image, description, brand, origin, stock, colour swatches, star rating, reviews, and one-click "Find similar".
 - **Favorites** — tap the ♡ on any card to save a product; manage saved items from the Favorites link in the top bar.
-- **Reviews & ratings** — signed-in users can post star ratings and reviews; verified-purchase badges are awarded automatically. Ratings appear on product cards.
+- **Reviews & ratings** — signed-in users can post one star rating and review per product (writing again updates it); verified-purchase badges are awarded automatically. Ratings appear on product cards.
 - **Personalised picks** — "Picked for You" ranks products using your recently viewed items, favorites, cart, orders and colour preferences. A "Recently Viewed" strip lets you pick up where you left off.
-- **Coupons** — apply `WELCOME20` (20% off ¥100+), `SAVE10` (¥10 off ¥50+), or `FREESHIP` in the cart before checkout.
+- **Coupons** — signed-in customers can apply `WELCOME20` (20% off ¥100+) once per account. ¥10-off and free-shipping coupons come only from loyalty rewards, as personal one-use codes.
 - **Profile dashboard** — click your name in the top bar for order count, total spent, favorites, reviews, and visual-search stats.
 - **Smart search** — the search box suggests products, brands and countries as you type, plus trending terms.
 - **Comparison** — add up to four products with the ⇄ Compare button and view a side-by-side table of price, rating, brand, stock and colours.
 - **Full checkout** — choose a saved address (or add one), pick standard/express/pickup delivery and a payment method, then place the order. Points are earned on every order.
-- **Addresses & loyalty points** — manage delivery addresses in your profile and redeem points for coupon codes.
+- **Addresses & loyalty points** — manage delivery addresses in your profile and redeem points for coupon codes. Each code (e.g. `SAVE10-9F2A7C1B3D`) works once, only for your account, and unused ones are listed in your profile.
 - **Admin dashboard** — provision an admin with `ADMIN_EMAIL` and `ADMIN_PASSWORD` to see store stats, manage products and stock, update order statuses, and view users. Customer supplied text is escaped before display, with browser security headers and a restrictive content security policy.
 
 ## API
@@ -58,14 +58,14 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | `DELETE` | `/api/cart/:id` | Remove item |
 | `POST` | `/api/checkout` | Place order from cart |
 | `GET` | `/api/orders` | Current owner's order history |
-| `POST` | `/api/visual-search` | `{ image: dataURL, palette, category? }` → ranked matches |
+| `POST` | `/api/visual-search` | `{ image: dataURL, palette, category? }` → ranked matches (PNG, JPG or WebP, under 2 MB) |
 | `GET` | `/api/visual-searches` | Recent visual searches |
 | `GET` / `POST` | `/api/wishlist` | List favorites / toggle `{ id }` |
 | `DELETE` | `/api/wishlist/:id` | Remove favorite |
 | `GET` / `POST` | `/api/recently-viewed` | List / record `{ id }` |
 | `GET` / `POST` | `/api/recommendations?limit=` | Personalised product picks |
-| `GET` / `POST` | `/api/products/:id/reviews` | List / add `{ rating, title, body }` (sign-in required to add) |
-| `GET` | `/api/coupons` | Available coupon codes |
+| `GET` / `POST` | `/api/products/:id/reviews` | List / add `{ rating, title, body }` (sign-in required; a second post updates your review) |
+| `GET` | `/api/coupons` | `{ coupons, mine }`: public codes, and your unused reward codes |
 | `POST` | `/api/coupons/validate` | `{ code, subtotal }` → validity + discount |
 | `GET` | `/api/suggestions?q=` | Search suggestions + trending terms |
 | `POST` | `/api/search` | Record a submitted search `{ term }` (feeds trending) |
@@ -73,7 +73,7 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | `GET` / `POST` | `/api/addresses` | List / create `{ name, phone, line1, ... }` |
 | `PUT` / `DELETE` | `/api/addresses/:id` | Update / remove address |
 | `GET` | `/api/rewards` | Points, rewards and redemptions |
-| `POST` | `/api/rewards/redeem` | `{ rewardId }` → coupon code |
+| `POST` | `/api/rewards/redeem` | `{ rewardId }` → a personal one-use coupon code |
 | `GET` | `/api/admin/stats` | Dashboard metrics (admin only) |
 | `GET` / `POST` | `/api/admin/products` | List / create products (admin only) |
 | `PUT` / `DELETE` | `/api/admin/products/:id` | Update / delete product (admin only) |
@@ -98,6 +98,8 @@ Changes are saved within 1.5 seconds, in the background, and always on shutdown 
 - **Passwords** are hashed with scrypt (N=2^14, r=8, p=5, as recommended by OWASP) off the main thread. Hashes from older versions keep working and are upgraded automatically at the next sign-in.
 - **Sessions**: the cookie holds a 256-bit random token; `store.json` keeps only its SHA-256, so a copy of the file can't be used to sign in. Expired sessions are removed automatically.
 - **Sign-in throttling**: 5 free attempts, then waits of 2 s, 4 s, 8 s … up to 15 minutes (per email+IP and per IP).
+- **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. Behind a proxy every visitor shares the proxy's IP, so read the real address from `X-Forwarded-For` before deploying that way.
+- **Uploads** must really be PNG, JPG or WebP images (their first bytes are checked), under 2 MB.
 - **Encryption at rest (optional)**: set `STORE_ENCRYPTION_KEY` to encrypt `store.json` with AES-256-GCM, which also detects tampering. An existing unencrypted file is encrypted on the next save.
 
 ```bash

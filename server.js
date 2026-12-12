@@ -22,8 +22,10 @@ const SEED_FILE = path.join(ROOT, 'data', 'products.json');
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000; // PORT=0 picks any free port
 const SESSION_AGE = 60 * 60 * 24 * 7; // 7 days
 const MAX_PASSWORD_LEN = 256; // security: avoid scrypt DoS via long passwords
+// Coupon rules. Only `public` codes can be typed as-is, and each account may use one once.
+// The others exist only as personal single-use codes bought with loyalty points (see REWARDS).
 const COUPONS = [
-  { code: 'WELCOME20', type: 'percent', value: 20, minSubtotal: 100, label: '20% off orders over ¥100' },
+  { code: 'WELCOME20', type: 'percent', value: 20, minSubtotal: 100, label: '20% off orders over ¥100', public: true },
   { code: 'SAVE10', type: 'fixed', value: 10, minSubtotal: 50, label: '¥10 off orders over ¥50' },
   { code: 'FREESHIP', type: 'shipping', value: 0, minSubtotal: 0, label: 'Free shipping on any order' },
 ];
@@ -49,8 +51,13 @@ const ALLOWED_ORIGINS = new Set((process.env.ORIGIN_WHITELIST || '').split(',').
 const MAX_VISUAL_SEARCHES = 500;
 const MAX_SEARCH_HISTORY_KEYS = 100;
 const MAX_CART_LINES = 50;
-const MAX_REVIEWS = 1000;
 const SEARCH_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_UPLOAD_BYTES = 2_000_000; // the storefront uploads a resized copy, typically ~100 KB
+
+// Limits on actions that create data, per client IP (in memory; a restart resets them).
+// Reviews need no counter: each account gets one review per product.
+const SIGNUP_LIMIT = { max: 5, windowMs: 60 * 60 * 1000 }; // new accounts per hour
+const UPLOAD_LIMIT = { max: 20, windowMs: 10 * 60 * 1000 }; // photo searches per 10 minutes
 
 // Login throttling (S5). In memory only, so restarting the server clears every lock.
 // key -> { attempts, lockedUntil (ms timestamp, 0 = not locked), lastAttempt }
@@ -99,6 +106,48 @@ function migrateSessionKeys(data) {
   data.sessionKeyFormat = 'sha256';
 }
 
+// A reward coupon that only its owner can use, once: e.g. "SAVE10-9F2A7C1B3D".
+function personalCouponCode(template) {
+  return `${template}-${randomBytes(5).toString('hex').toUpperCase()}`;
+}
+
+// Brings commerce data from older versions in line with the current rules. Safe to run every start.
+function migrateCommerceData(data) {
+  // Coupon rules live in code; refresh the stored copy so policy changes take effect.
+  data.coupons = COUPONS.map((coupon) => ({ ...coupon }));
+  data.couponUses = data.couponUses || {};
+  // "Once per account" includes public codes used on orders placed before this rule existed.
+  for (const order of data.orders || []) {
+    if (!COUPONS.some((c) => c.public && c.code === order.coupon)) continue;
+    const used = data.couponUses[order.ownerId] || (data.couponUses[order.ownerId] = []);
+    if (!used.includes(order.coupon)) used.push(order.coupon);
+  }
+  // Rewards used to hand out the shared code itself ("SAVE10"), which anyone could reuse.
+  // Turn each past redemption into a personal single-use code so nobody loses points they spent.
+  for (const list of Object.values(data.redemptions)) {
+    list.forEach((entry) => {
+      if (entry.template) return;
+      entry.template = entry.code;
+      entry.code = personalCouponCode(entry.code);
+      entry.usedAt = null;
+    });
+  }
+  // One review per customer per product: keep each customer's newest, drop older duplicates.
+  const seen = new Set();
+  const before = data.reviews.length;
+  data.reviews = [...data.reviews]
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .filter((review) => {
+      const key = `${review.ownerId}|${review.productId}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  if (data.reviews.length < before) {
+    console.log(`Merged ${before - data.reviews.length} duplicate review(s): one review per customer per product`);
+  }
+}
+
 function loadStore() {
   STORE_KEY = security.parseEncryptionKey(process.env.STORE_ENCRYPTION_KEY);
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -117,11 +166,11 @@ function loadStore() {
     saved.reviews = saved.reviews || [];
     saved.recentlyViewed = saved.recentlyViewed || {};
     saved.searchHistory = saved.searchHistory || {};
-    saved.coupons = saved.coupons || COUPONS;
     saved.addresses = saved.addresses || {};
     saved.points = saved.points || {};
     saved.redemptions = saved.redemptions || {};
     saved.users = saved.users || [];
+    migrateCommerceData(saved);
     migrateSessionKeys(saved);
     configureAdmin(saved);
     return saved;
@@ -137,12 +186,12 @@ function loadStore() {
     reviews: [],
     recentlyViewed: {},
     searchHistory: {},
-    coupons: COUPONS,
     addresses: {},
     points: {},
     redemptions: {},
     sessionKeyFormat: 'sha256',
   };
+  migrateCommerceData(fresh); // adds coupon rules and the empty couponUses map
   configureAdmin(fresh);
   return fresh; // written (encrypted if a key is set) by writeStoreSync() at startup
 }
@@ -256,13 +305,86 @@ const usersById = new Map(store.users.map((user) => [user.id, user]));
 // (no account enumeration by timing). Computed once here, never per request.
 const DUMMY_PASSWORD_HASH = security.hashPasswordSync(randomBytes(16).toString('hex'));
 
+/* ---------- limits on actions that create data ---------- */
+
+const actionCounters = new Map(); // key -> { count, resetAt }
+
+function clientIp(req) {
+  return req.socket.remoteAddress || 'unknown';
+}
+
+// Fixed-window counter. Counts the action and returns 0 if it may go ahead,
+// otherwise returns the seconds until the window resets.
+function takeActionSlot(key, { max, windowMs }, now = Date.now()) {
+  let entry = actionCounters.get(key);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + windowMs };
+    actionCounters.set(key, entry);
+  }
+  if (entry.count >= max) return Math.ceil((entry.resetAt - now) / 1000);
+  entry.count += 1;
+  return 0;
+}
+
+function tooMany(res, seconds, what) {
+  const wait = seconds >= 120 ? `${Math.ceil(seconds / 60)} minutes` : `${seconds}s`;
+  return json(res, 429, { error: `Too many ${what}. Try again in ${wait}.`, retryAfter: seconds }, { 'Retry-After': String(seconds) });
+}
+
+/* ---------- uploaded search photos ---------- */
+
+// Names the server gives uploads, e.g. "mxk3j2a-1f2e3d4c5b6a.jpg". Cleanup only ever touches
+// files that match, so a DATA_DIR shared with anything else is safe.
+const UPLOAD_NAME = /^[a-z0-9]+-[0-9a-f]{12}\.(png|jpg|webp)$/;
+
+// Each allowed format's opening bytes. Checked so only real images are stored, never other files renamed .png.
+const IMAGE_SIGNATURES = {
+  png: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+  jpeg: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  webp: (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP',
+};
+
+const uploadsInProgress = new Set(); // on disk, but their search isn't saved yet: never orphans
+
+function uploadName(url) {
+  const value = String(url || '');
+  return value.startsWith('/uploads/') ? path.basename(value) : null;
+}
+
+function deleteUpload(name) {
+  if (!UPLOAD_NAME.test(name)) return;
+  fs.promises.unlink(path.join(UPLOAD_DIR, name)).catch((error) => {
+    if (error.code !== 'ENOENT') console.error('Could not delete upload:', error);
+  });
+}
+
+// Keeps the newest MAX_VISUAL_SEARCHES searches and deletes the photos of the rest
+// (unless a product image points at the same file).
+function trimVisualSearches() {
+  if (store.visualSearches.length <= MAX_VISUAL_SEARCHES) return;
+  const removed = store.visualSearches.splice(MAX_VISUAL_SEARCHES);
+  const usedByProducts = new Set(store.products.map((p) => uploadName(p.img)).filter(Boolean));
+  removed.map((search) => uploadName(search.imageUrl)).filter((name) => name && !usedByProducts.has(name)).forEach(deleteUpload);
+  saveStore();
+}
+
+// At startup: delete upload files nothing refers to (left over from before photos were
+// deleted along with their searches). Runs in the background.
+async function removeOrphanUploads() {
+  const files = await fs.promises.readdir(UPLOAD_DIR);
+  const keep = new Set([
+    ...store.visualSearches.map((s) => uploadName(s.imageUrl)),
+    ...store.products.map((p) => uploadName(p.img)),
+  ].filter(Boolean));
+  const orphans = files.filter((name) => UPLOAD_NAME.test(name) && !keep.has(name) && !uploadsInProgress.has(name));
+  orphans.forEach(deleteUpload);
+  if (orphans.length) console.log(`Removing ${orphans.length} unused upload file(s)`);
+}
+
 /* Security: resource caps + TTL sweepers (S6) */
 
 function enforceResourceCaps() {
-  // Cap visual searches
-  if (store.visualSearches.length > MAX_VISUAL_SEARCHES) {
-    store.visualSearches = store.visualSearches.slice(0, MAX_VISUAL_SEARCHES);
-  }
+  trimVisualSearches(); // also deletes the trimmed searches' photos
   // Delete old search history (TTL)
   const now = Date.now();
   const before = store.searchHistory;
@@ -296,6 +418,10 @@ setInterval(() => {
     }
   }
   if (expired) saveStore();
+  // Forget sign-up/upload counters whose window has ended
+  for (const [key, entry] of actionCounters) {
+    if (entry.resetAt <= now) actionCounters.delete(key);
+  }
   // Forget login counters that are unlocked and have been quiet for a while
   for (const [key, entry] of loginThrottle) {
     if (entry.lockedUntil <= now && now - entry.lastAttempt > LOGIN_THROTTLE_FORGET_MS) loginThrottle.delete(key);
@@ -524,8 +650,17 @@ function getCart(ownerId, allowCreate = true) {
   return store.carts[ownerId];
 }
 
+// Cart lines priced from the product as it is NOW (name, price and image can change after an
+// item is added). Lines whose product has been deleted are left out. Read-only (S6).
+function liveCartLines(ownerId) {
+  return getCart(ownerId, false).flatMap((line) => {
+    const product = productsIndex.get(line.id);
+    return product ? [{ ...line, name: product.name, price: product.price, img: product.img, tag: product.tag }] : [];
+  });
+}
+
 function cartSummary(ownerId) {
-  const items = getCart(ownerId, false); // No mutation on read (S6)
+  const items = liveCartLines(ownerId);
   return {
     items,
     count: items.reduce((sum, item) => sum + item.quantity, 0),
@@ -638,12 +773,43 @@ function recommend(ownerId, limit = 8) {
   return scored.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-function couponFor(code, subtotal) {
-  const coupon = store.coupons.find((c) => c.code === String(code || '').trim().toUpperCase());
-  if (!coupon) return { valid: false, error: 'That coupon code was not recognised' };
-  if (subtotal < coupon.minSubtotal) return { valid: false, error: `Spend ¥${coupon.minSubtotal.toFixed(2)} or more to use ${coupon.code}` };
-  const raw = coupon.type === 'percent' ? subtotal * coupon.value / 100 : coupon.type === 'fixed' ? coupon.value : 0;
-  return { valid: true, coupon, discount: Number(Math.min(subtotal, raw).toFixed(2)) };
+// What a typed code is worth to THIS shopper. Personal reward codes work only for their owner,
+// once; public codes need an account and work once per account. Unknown codes and other
+// people's codes get the same answer, so valid codes can't be discovered by guessing.
+function resolveCoupon(code, subtotal, ctx) {
+  const typed = String(code || '').trim().toUpperCase();
+  const personal = (store.redemptions[ctx.ownerId] || []).find((entry) => entry.code === typed) || null;
+  const rule = personal
+    ? store.coupons.find((c) => c.code === personal.template)
+    : store.coupons.find((c) => c.code === typed && c.public);
+  if (!rule) return { error: 'That coupon code was not recognised' };
+  if (personal?.usedAt) return { error: 'That coupon has already been used' };
+  if (!personal && !ctx.user) return { error: `Sign in to use ${rule.code}` };
+  if (!personal && (store.couponUses[ctx.ownerId] || []).includes(rule.code)) return { error: `You've already used ${rule.code}` };
+  if (subtotal < rule.minSubtotal) return { error: `Spend ¥${rule.minSubtotal.toFixed(2)} or more to use ${typed}` };
+  const raw = rule.type === 'percent' ? subtotal * rule.value / 100 : rule.type === 'fixed' ? rule.value : 0;
+  return { code: typed, rule, personal, discount: Number(Math.min(subtotal, raw).toFixed(2)) };
+}
+
+function markCouponUsed({ rule, personal }, ctx, orderId) {
+  if (personal) {
+    personal.usedAt = new Date().toISOString();
+    personal.orderId = orderId;
+  } else {
+    (store.couponUses[ctx.ownerId] || (store.couponUses[ctx.ownerId] = [])).push(rule.code);
+  }
+}
+
+// The answer POST /api/coupons/validate gives the cart.
+function couponFor(code, subtotal, ctx) {
+  const check = resolveCoupon(code, subtotal, ctx);
+  if (check.error) return { valid: false, error: check.error };
+  const { rule } = check;
+  return {
+    valid: true,
+    coupon: { code: check.code, type: rule.type, value: rule.value, minSubtotal: rule.minSubtotal, label: rule.label },
+    discount: check.discount,
+  };
 }
 
 /* ---------- visual search helpers ---------- */
@@ -694,6 +860,9 @@ async function handleApi(req, res, url) {
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return json(res, 400, { error: 'Enter a valid email address' });
     if (cleanPassword.length < 6 || cleanPassword.length > MAX_PASSWORD_LEN) return json(res, 400, { error: 'Password must be 6–256 characters' });
     if (store.users.some((u) => u.email === cleanEmail)) return json(res, 409, { error: 'That email is already in use' });
+    // Counted before hashing, so typos don't use up the allowance but parallel bursts can't exceed it.
+    const signupWait = takeActionSlot(`signup:${clientIp(req)}`, SIGNUP_LIMIT);
+    if (signupWait) return tooMany(res, signupWait, 'new accounts from your network');
 
     const passwordHash = await security.hashPassword(cleanPassword); // off the event loop
     // Re-check after the await: a parallel request may have registered this email meanwhile.
@@ -718,7 +887,7 @@ async function handleApi(req, res, url) {
     const cleanEmail = String(email || '').trim().toLowerCase();
     const user = store.users.find((u) => u.email === cleanEmail);
     // Security: login throttling (S5) — policy lives in loginThrottleKeys() / lockoutMs()
-    const throttleKeys = loginThrottleKeys(cleanEmail, req.socket.remoteAddress || 'unknown');
+    const throttleKeys = loginThrottleKeys(cleanEmail, clientIp(req));
     const waitMs = loginLockRemaining(throttleKeys);
     if (waitMs > 0) {
       const seconds = Math.ceil(waitMs / 1000);
@@ -860,29 +1029,28 @@ async function handleApi(req, res, url) {
 
   if (resource === 'checkout' && method === 'POST') {
     const body = await readBody(req);
-    const cart = getCart(ctx.ownerId);
-    if (!cart.length) return json(res, 400, { error: 'Your cart is empty' });
-    const items = cart.map((item) => ({ ...item }));
+    const items = liveCartLines(ctx.ownerId); // charged at today's prices, not the add-to-cart price
+    if (!items.length) return json(res, 400, { error: 'Your cart is empty' });
 
     // Security: verify stock at checkout (I1 - prevents oversold orders)
     for (const item of items) {
       const product = productsIndex.get(item.id);
-      if (!product) return json(res, 400, { error: `Product #${item.id} is no longer available` });
       if (item.quantity > product.stock) return json(res, 400, { error: `Only ${product.stock} of ${product.name} left` });
     }
 
     const subtotal = Number(items.reduce((sum, item) => sum + item.price * item.quantity, 0).toFixed(2));
     let discount = 0;
     let coupon = null;
+    let couponCheck = null;
     if (body.code) {
-      const check = couponFor(body.code, subtotal);
-      if (!check.valid) return json(res, 400, { error: check.error });
-      coupon = check.coupon.code;
-      discount = check.discount;
+      couponCheck = resolveCoupon(body.code, subtotal, ctx);
+      if (couponCheck.error) return json(res, 400, { error: couponCheck.error });
+      coupon = couponCheck.code;
+      discount = couponCheck.discount;
     }
     const deliveryKey = DELIVERY[body.delivery] ? body.delivery : 'standard';
     const deliveryFee = deliveryKey === 'standard' ? (subtotal >= 200 ? 0 : DELIVERY.standard.fee) : DELIVERY[deliveryKey].fee;
-    const shipping = coupon === 'FREESHIP' ? 0 : deliveryFee;
+    const shipping = couponCheck?.rule.type === 'shipping' ? 0 : deliveryFee;
     const savedAddress = body.addressId ? addressesFor(ctx.ownerId).find((a) => a.id === Number(body.addressId)) : null;
     const address = savedAddress || {
       name: String(body.address?.name || ctx.user?.name || 'Guest'),
@@ -916,6 +1084,7 @@ async function handleApi(req, res, url) {
       const product = productsIndex.get(item.id);
       if (product) product.stock = Math.max(0, product.stock - item.quantity);
     });
+    if (couponCheck) markCouponUsed(couponCheck, ctx, order.id); // same tick as the check: no double spend
     store.orders.unshift(order);
     store.carts[ctx.ownerId] = [];
     saveStore();
@@ -935,16 +1104,25 @@ async function handleApi(req, res, url) {
   /* ---- visual search ---- */
 
   if (resource === 'visual-search' && method === 'POST') {
+    // Checked before reading the body, so a flood of uploads costs almost nothing to refuse.
+    const uploadWait = takeActionSlot(`upload:${clientIp(req)}`, UPLOAD_LIMIT);
+    if (uploadWait) return tooMany(res, uploadWait, 'photo searches');
     const body = await readBody(req);
     const dataUrl = String(body.image || '');
     const match = dataUrl.match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/);
     if (!match) return json(res, 400, { error: 'Please upload a PNG, JPG or WebP image' });
     const buffer = Buffer.from(match[2], 'base64');
-    if (!buffer.length || buffer.length > 5_000_000) return json(res, 400, { error: 'Image must be under 5 MB' });
+    if (!buffer.length || buffer.length > MAX_UPLOAD_BYTES) return json(res, 400, { error: 'Image must be under 2 MB' });
+    if (!IMAGE_SIGNATURES[match[1]](buffer)) return json(res, 400, { error: 'That file is not a PNG, JPG or WebP image' });
 
     const extension = match[1] === 'jpeg' ? 'jpg' : match[1];
     const filename = `${Date.now().toString(36)}-${randomBytes(6).toString('hex')}.${extension}`;
-    fs.writeFileSync(path.join(UPLOAD_DIR, filename), buffer);
+    uploadsInProgress.add(filename);
+    try {
+      await fs.promises.writeFile(path.join(UPLOAD_DIR, filename), buffer); // off the event loop
+    } finally {
+      uploadsInProgress.delete(filename); // the search is saved below with no await in between
+    }
 
     const palette = Array.isArray(body.palette) ? body.palette.slice(0, 5).map(String) : [];
     const category = String(body.category || '');
@@ -955,7 +1133,7 @@ async function handleApi(req, res, url) {
       .map(({ score, ...product }) => ({ score, ...product }));
 
     const search = {
-      id: `VS${Date.now().toString(36).toUpperCase()}`,
+      id: `VS${Date.now().toString(36).toUpperCase()}${randomBytes(3).toString('hex').toUpperCase()}`,
       ownerId: ctx.ownerId,
       createdAt: new Date().toISOString(),
       imageUrl: `/uploads/${filename}`,
@@ -964,6 +1142,7 @@ async function handleApi(req, res, url) {
       matches,
     };
     store.visualSearches.unshift(search);
+    trimVisualSearches(); // enforce the cap now, deleting the oldest photos with their searches
     saveStore();
     return json(res, 201, search);
   }
@@ -1041,6 +1220,7 @@ async function handleApi(req, res, url) {
 
   if (resource === 'products' && id !== null && sub === 'reviews' && method === 'POST') {
     if (!ctx.user) return json(res, 401, { error: 'Sign in to write a review' });
+    if (!productsIndex.has(id)) return json(res, 404, { error: 'Product not found' });
     const body = await readBody(req);
     const rating = Number(body.rating);
     const title = String(body.title || '').trim().slice(0, 80);
@@ -1048,8 +1228,16 @@ async function handleApi(req, res, url) {
     if (!Number.isInteger(rating) || rating < 1 || rating > 5) return json(res, 400, { error: 'Choose a rating from 1 to 5 stars' });
     if (!text) return json(res, 400, { error: 'Please write a short review' });
     const verified = store.orders.some((order) => order.ownerId === ctx.ownerId && order.items.some((item) => item.id === id));
+    // One review per customer per product: writing again updates it, so nobody can stack ratings.
+    const existing = store.reviews.find((r) => r.ownerId === ctx.ownerId && r.productId === id);
+    if (existing) {
+      Object.assign(existing, { rating, title, body: text, verified, ownerName: ctx.user.name, updatedAt: new Date().toISOString() });
+      updateReviewStats(id);
+      saveStore();
+      return json(res, 200, { ...existing, updated: true });
+    }
     const review = {
-      id: `R${Date.now().toString(36).toUpperCase()}`,
+      id: `R${Date.now().toString(36).toUpperCase()}${randomBytes(3).toString('hex').toUpperCase()}`,
       productId: id,
       ownerId: ctx.ownerId,
       ownerName: ctx.user.name,
@@ -1067,13 +1255,17 @@ async function handleApi(req, res, url) {
 
   /* ---- coupons ---- */
 
+  // Public codes for everyone, plus the shopper's own unused reward codes. Reward rules stay private.
   if (resource === 'coupons' && method === 'GET') {
-    return json(res, 200, { coupons: store.coupons });
+    return json(res, 200, {
+      coupons: store.coupons.filter((c) => c.public),
+      mine: (store.redemptions[ctx.ownerId] || []).filter((r) => !r.usedAt).map(({ code, label }) => ({ code, label })),
+    });
   }
 
   if (resource === 'coupons' && rawId === 'validate' && method === 'POST') {
     const body = await readBody(req);
-    return json(res, 200, couponFor(body.code, Number(body.subtotal) || 0));
+    return json(res, 200, couponFor(body.code, Number(body.subtotal) || 0, ctx));
   }
 
   /* ---- search suggestions + profile ---- */
@@ -1203,12 +1395,18 @@ async function handleApi(req, res, url) {
     }
     store.points[ctx.ownerId] -= reward.cost;
     const redeemed = store.redemptions[ctx.ownerId] || (store.redemptions[ctx.ownerId] = []);
-    redeemed.unshift({ id: reward.id, code: reward.code, label: reward.label, createdAt: new Date().toISOString() });
-    if (!store.coupons.some((c) => c.code === reward.code)) {
-      store.coupons.push(COUPONS.find((c) => c.code === reward.code));
-    }
+    // A personal single-use code: worthless to anyone else, and spent once used at checkout.
+    const entry = {
+      id: reward.id,
+      template: reward.code,
+      code: personalCouponCode(reward.code),
+      label: reward.label,
+      createdAt: new Date().toISOString(),
+      usedAt: null,
+    };
+    redeemed.unshift(entry);
     saveStore();
-    return json(res, 200, { code: reward.code, points: store.points[ctx.ownerId] });
+    return json(res, 200, { code: entry.code, label: entry.label, points: store.points[ctx.ownerId] });
   }
 
   /* ---- admin dashboard ---- */
@@ -1442,6 +1640,7 @@ server.listen(PORT, () => {
   console.log(`Tmall clone running at http://localhost:${server.address().port}`);
   refreshAllReviewStats(); // Precompute review stats map (P1)
   writeStoreSync(); // persist load-time migrations (hashed session keys, encryption, admin)
+  removeOrphanUploads().catch((error) => console.error('Upload cleanup failed:', error));
 });
 
 /* ---------- shutdown: never lose the last changes ---------- */

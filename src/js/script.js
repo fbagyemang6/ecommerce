@@ -85,7 +85,11 @@ async function api(path, options = {}) {
   let data;
   try { data = await response.json(); }
   catch { throw new Error(`Expected a JSON response from ${window.location.origin}/api${path} but received HTTP ${response.status}.`); }
-  if (!response.ok) throw new Error(data.error || "Something went wrong");
+  if (!response.ok) {
+    const error = new Error(data.error || "Something went wrong");
+    error.status = response.status; // the server answered: callers shouldn't treat this as offline
+    throw error;
+  }
   return data;
 }
 
@@ -376,7 +380,7 @@ async function checkout() {
   const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
   const discount = appliedCoupon?.discount || 0;
   const couponCode = appliedCoupon?.code || null;
-  const shipping = subtotal >= 200 || couponCode === "FREESHIP" ? 0 : 10;
+  const shipping = subtotal >= 200 || appliedCoupon?.type === "shipping" ? 0 : 10;
   const order = {
     id: `TM${Date.now().toString(36).toUpperCase()}`,
     createdAt: new Date().toISOString(), items, subtotal, discount, coupon: couponCode, shipping,
@@ -690,7 +694,7 @@ async function applyCoupon() {
     else result = { valid: true, coupon, discount: coupon.type === "percent" ? Number((subtotal * coupon.value / 100).toFixed(2)) : coupon.value || 0 };
   }
   if (!result.valid) { feedback.textContent = result.error; feedback.classList.add("error"); return; }
-  appliedCoupon = { code: result.coupon.code, discount: result.discount, minSubtotal: result.coupon.minSubtotal };
+  appliedCoupon = { code: result.coupon.code || code, type: result.coupon.type, discount: result.discount, minSubtotal: result.coupon.minSubtotal };
   feedback.textContent = `✓ ${result.coupon.label} applied`;
   feedback.classList.remove("error");
   renderCart({ items: cartItems, count: cartItems.reduce((s, i) => s + i.quantity, 0), subtotal });
@@ -757,6 +761,8 @@ async function openProfile() {
   const heading = $("#profile-heading");
   if (heading) heading.textContent = `${currentUser.name}'s Account`;
   const s = data.stats;
+  // Reward coupons are personal one-use codes; list the unused ones so they're never lost.
+  const myCodes = (rewards.redeemed || []).filter((r) => !r.usedAt);
   body.innerHTML = `
     <div class="profile-stats">
       <div class="profile-stat"><b>${s.orders}</b><span>Orders</span></div>
@@ -774,6 +780,7 @@ async function openProfile() {
     </div>
     <div class="checkout-section"><h4>Loyalty points · ${rewards.points}</h4>
       <div class="rewards-grid">${rewards.rewards.map((r) => `<div class="reward-card"><strong>${r.label}</strong>${r.cost} points<br /><button class="mini-btn" data-redeem="${r.id}">Redeem</button></div>`).join("") || `<p class="cart-empty">No rewards available.</p>`}</div>
+      ${myCodes.length ? `<p class="reward-codes">Your coupons (one use each): ${myCodes.map((r) => `<code>${escapeHtml(r.code)}</code> ${escapeHtml(r.label)}`).join(" · ")}</p>` : ""}
     </div>
     <div class="checkout-section"><h4>Saved addresses</h4>
       <div class="address-grid">${addresses.length
@@ -869,7 +876,7 @@ async function loadCheckout() {
   const subtotal = cartItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
   const discount = appliedCoupon?.discount || 0;
   const fee = checkoutState.delivery === "standard" ? (subtotal >= 200 ? 0 : 10) : checkoutState.delivery === "express" ? 25 : 0;
-  const shipping = appliedCoupon?.code === "FREESHIP" ? 0 : fee;
+  const shipping = appliedCoupon?.type === "shipping" ? 0 : fee; // FREESHIP or a personal FREESHIP-… code
   const total = Math.max(0, subtotal - discount + shipping);
   const deliveryOptions = [
     ["standard", "Standard · 3–5 days", subtotal >= 200 ? "Free" : "¥ 10"],
@@ -1127,7 +1134,17 @@ function extractFeatures(file) {
           .sort((a, b2) => b2.count - a.count)
           .slice(0, 3)
           .map((bucket) => rgbToHex(bucket.r / bucket.count, bucket.g / bucket.count, bucket.b / bucket.count));
-        resolve({ dataUrl: reader.result, average: n ? rgbToHex(r / n, g / n, b / n) : "#cccccc", palette });
+        // Upload a resized copy (longest side 800px): plenty for matching and the recent-searches
+        // thumbnail, and a fraction of a phone photo's size, so uploads are fast and use little disk.
+        const scale = Math.min(1, 800 / Math.max(image.naturalWidth, image.naturalHeight));
+        const resized = document.createElement("canvas");
+        resized.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        resized.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        const resizedCtx = resized.getContext("2d");
+        resizedCtx.fillStyle = "#ffffff"; // JPEG has no transparency
+        resizedCtx.fillRect(0, 0, resized.width, resized.height);
+        resizedCtx.drawImage(image, 0, 0, resized.width, resized.height);
+        resolve({ dataUrl: resized.toDataURL("image/jpeg", 0.85), average: n ? rgbToHex(r / n, g / n, b / n) : "#cccccc", palette });
       };
       image.src = reader.result;
     };
@@ -1138,7 +1155,7 @@ function extractFeatures(file) {
 async function handleVisualFile(file) {
   if (!file) return;
   if (!/^image\/(png|jpeg|webp)$/.test(file.type)) return toast("Please choose a PNG, JPG or WebP image");
-  if (file.size > 5_000_000) return toast("That image is larger than 5 MB");
+  if (file.size > 20_000_000) return toast("That image is larger than 20 MB"); // it's resized before upload
   const results = $("#visual-results");
   if (results) results.innerHTML = `<p class="cart-empty">Looking for matches…</p>`;
   try {
@@ -1160,7 +1177,10 @@ async function handleVisualFile(file) {
         renderVisualMatches(visual.result.matches);
         loadRecentSearches();
         return;
-      } catch { useApi = false; }
+      } catch (error) {
+        if (error.status) throw error; // e.g. too many photo searches: show the server's message
+        useApi = false; // server unreachable: match colours locally instead
+      }
     }
     const scored = products.map((p) => ({ ...p, score: localScore(features.palette, p, category) })).sort((a, b) => b.score - a.score).slice(0, 8);
     visual.result = { matches: scored };
@@ -1384,9 +1404,9 @@ document.addEventListener("submit", async (event) => {
   const body = $("#review-body")?.value.trim();
   if (!body) return toast("Please write a short review");
   try {
-    await api(`/products/${productId}/reviews`, { method: "POST", body: JSON.stringify({ rating: selectedRating, title, body }) });
+    const saved = await api(`/products/${productId}/reviews`, { method: "POST", body: JSON.stringify({ rating: selectedRating, title, body }) });
     selectedRating = 5;
-    toast("Thanks for sharing your review!");
+    toast(saved.updated ? "Your review has been updated" : "Thanks for sharing your review!");
     loadReviews(productId);
     loadRecommendations();
   } catch (error) { toast(error.message); }
