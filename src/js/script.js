@@ -453,8 +453,15 @@ async function openOrders() {
 function setAuthMode(mode) {
   const login = mode === "login";
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.mode === mode));
-  $("#auth-name").hidden = login;
-  $("#auth-password").autocomplete = login ? "current-password" : "new-password";
+  const name = $("#auth-name");
+  const password = $("#auth-password");
+  $("#auth-name-field").hidden = login;
+  // The browser checks these before sending, matching the server's rules for new accounts.
+  // Sign-in keeps no length rule: accounts made before the 8-character rule still sign in.
+  name.required = !login;
+  password.minLength = login ? 0 : 8;
+  password.placeholder = login ? "Your password" : "At least 8 characters";
+  password.autocomplete = login ? "current-password" : "new-password";
   $("#auth-submit").textContent = login ? "Sign In" : "Create Account";
   $("#auth-heading").textContent = login ? "Welcome back" : "Join Tmall";
   $("#auth-error").textContent = "";
@@ -464,6 +471,13 @@ function openAuth(mode = "login") {
   setAuthMode(mode);
   $("#auth-overlay")?.classList.add("open");
   $("#auth-modal")?.classList.add("open");
+  focusFirstAuthField();
+}
+
+// Start typing in the first box of the form that is showing: name when creating an account.
+function focusFirstAuthField() {
+  const first = $("#auth-name-field").hidden ? $("#auth-email") : $("#auth-name");
+  first?.focus();
 }
 
 function closeAuth() {
@@ -1361,7 +1375,9 @@ $("#auth-trigger")?.addEventListener("click", (e) => { e.preventDefault(); curre
 $("#register-trigger")?.addEventListener("click", (e) => { e.preventDefault(); currentUser ? logout() : openAuth("register"); });
 $("#member-auth")?.addEventListener("click", (e) => { e.preventDefault(); currentUser ? openProfile() : openAuth("login"); });
 $("#member-register")?.addEventListener("click", (e) => { e.preventDefault(); currentUser ? logout() : openAuth("register"); });
-document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => setAuthMode(tab.dataset.mode)));
+document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => { setAuthMode(tab.dataset.mode); focusFirstAuthField(); }));
+// An error from the last attempt is out of date as soon as the visitor edits the form.
+$("#auth-form")?.addEventListener("input", () => { const error = $("#auth-error"); if (error) error.textContent = ""; });
 $("#auth-form")?.addEventListener("submit", submitAuth);
 $("#auth-close")?.addEventListener("click", closeAuth);
 $("#auth-overlay")?.addEventListener("click", closeAuth);

@@ -394,25 +394,37 @@
 				><button class="auth-tab" data-mode="register">Create Account</button>
 			</div>
 			<form id="auth-form">
-				<input
-					type="text"
-					id="auth-name"
-					placeholder="Your name"
-					autocomplete="name"
-					hidden
-				/><input
-					type="email"
-					id="auth-email"
-					placeholder="Email address"
-					autocomplete="email"
-					required
-				/><input
-					type="password"
-					id="auth-password"
-					placeholder="Password (8+ characters)"
-					autocomplete="current-password"
-					required
-				/>
+				<label class="auth-field" id="auth-name-field" hidden>
+					<span>Name</span>
+					<input
+						type="text"
+						id="auth-name"
+						placeholder="e.g. Ama Mensah"
+						autocomplete="name"
+						minlength="2"
+						maxlength="40"
+					/>
+				</label>
+				<label class="auth-field">
+					<span>Email</span>
+					<input
+						type="email"
+						id="auth-email"
+						placeholder="you@example.com"
+						autocomplete="email"
+						required
+					/>
+				</label>
+				<label class="auth-field">
+					<span>Password</span>
+					<input
+						type="password"
+						id="auth-password"
+						placeholder="Your password"
+						autocomplete="current-password"
+						required
+					/>
+				</label>
 				<p class="auth-error" id="auth-error"></p>
 				<button type="submit" id="auth-submit">Sign In</button>
 			</form>
