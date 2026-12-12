@@ -9,15 +9,17 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomBytes, scryptSync, timingSafeEqual } = require('node:crypto');
-const { promisify } = require('node:util');
+const { randomBytes } = require('node:crypto');
+const security = require('./lib/security');
 
 const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, 'data');
+const PUBLIC_DIR = path.join(ROOT, 'src');
+// DATA_DIR holds runtime state (store.json, uploads); override it to run against a scratch folder.
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const STORE_FILE = path.join(DATA_DIR, 'store.json');
-const SEED_FILE = path.join(DATA_DIR, 'products.json');
-const PORT = Number(process.env.PORT) || 3000;
+const SEED_FILE = path.join(ROOT, 'data', 'products.json');
+const PORT = process.env.PORT ? Number(process.env.PORT) : 3000; // PORT=0 picks any free port
 const SESSION_AGE = 60 * 60 * 24 * 7; // 7 days
 const MAX_PASSWORD_LEN = 256; // security: avoid scrypt DoS via long passwords
 const COUPONS = [
@@ -42,9 +44,9 @@ const ORDER_STATUSES = new Set(['Confirmed', 'Processing', 'Shipped', 'Delivered
 // The page's own origin is always allowed; see isAllowedOrigin().
 const ALLOWED_ORIGINS = new Set((process.env.ORIGIN_WHITELIST || '').split(',').map((o) => o.trim()).filter(Boolean));
 
-// Resource caps — array bounds to prevent store growth DoS (S6)
+// Resource caps — array bounds to prevent store growth DoS (S6). Orders are deliberately NOT
+// capped: they are business records, and each one consumes stock, so stock already bounds them.
 const MAX_VISUAL_SEARCHES = 500;
-const MAX_ORDERS = 200;
 const MAX_SEARCH_HISTORY_KEYS = 100;
 const MAX_CART_LINES = 50;
 const MAX_REVIEWS = 1000;
@@ -77,10 +79,31 @@ const MIME = {
 
 /* ---------- storage ---------- */
 
+// Optional encryption at rest (AES-256-GCM). Parsed at startup; see loadStore() for errors.
+let STORE_KEY = null;
+
+// Reads store.json, decrypting it when it was saved encrypted. A plaintext file is accepted
+// even when a key is set: it is encrypted at the next save, which migrates it in place.
+function readStoreFile() {
+  const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+  return security.isEncryptedStore(parsed) ? JSON.parse(security.decryptStore(parsed, STORE_KEY)) : parsed;
+}
+
+// Session keys used to be the raw cookie tokens. Re-key them by SHA-256 once, so existing
+// sign-ins keep working (the cookie still hashes to the new key) and the file holds no tokens.
+function migrateSessionKeys(data) {
+  if (data.sessionKeyFormat === 'sha256') return;
+  data.sessions = Object.fromEntries(
+    Object.entries(data.sessions || {}).map(([token, session]) => [security.hashSessionToken(token), session]),
+  );
+  data.sessionKeyFormat = 'sha256';
+}
+
 function loadStore() {
+  STORE_KEY = security.parseEncryptionKey(process.env.STORE_ENCRYPTION_KEY);
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   if (fs.existsSync(STORE_FILE)) {
-    const saved = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    const saved = readStoreFile();
     // migrate an older single-cart store, if present
     if (!saved.users) {
       saved.users = [];
@@ -99,6 +122,7 @@ function loadStore() {
     saved.points = saved.points || {};
     saved.redemptions = saved.redemptions || {};
     saved.users = saved.users || [];
+    migrateSessionKeys(saved);
     configureAdmin(saved);
     return saved;
   }
@@ -117,10 +141,10 @@ function loadStore() {
     addresses: {},
     points: {},
     redemptions: {},
+    sessionKeyFormat: 'sha256',
   };
   configureAdmin(fresh);
-  fs.writeFileSync(STORE_FILE, JSON.stringify(fresh, null, 2));
-  return fresh;
+  return fresh; // written (encrypted if a key is set) by writeStoreSync() at startup
 }
 
 function configureAdmin(data) {
@@ -154,47 +178,83 @@ function configureAdmin(data) {
     data.users.push(admin);
   }
   admin.role = 'admin';
-  admin.passwordHash = hashPassword(password);
+  admin.passwordHash = security.hashPasswordSync(password); // startup only, so blocking is fine
   Object.entries(data.sessions).forEach(([token, session]) => {
     if (session.userId === admin.id) delete data.sessions[token];
   });
 }
 
-let store = loadStore();
-let saveDebounce = null;
-const SAVE_DEBOUNCE_MS = 1500;
+let store;
+try {
+  store = loadStore();
+} catch (error) {
+  // Wrong/missing encryption key, bad admin settings, unreadable store: say why and stop.
+  console.error(`Cannot start: ${error.message}`);
+  process.exit(1);
+}
 
+/* Saving: batched, non-blocking, never postponed indefinitely, flushed on shutdown. */
+
+const SAVE_DELAY_MS = 1500;
+let saveTimer = null;      // a write is scheduled
+let writing = null;        // promise of the write in progress
+let writeQueued = false;   // a write was requested while another was in progress
+
+function serializeStore() {
+  const text = JSON.stringify(store, null, STORE_KEY ? 0 : 2);
+  return STORE_KEY ? security.encryptStore(text, STORE_KEY) : text;
+}
+
+// Mark the store changed. The write happens SAVE_DELAY_MS after the FIRST unsaved change,
+// so steady traffic batches many changes into one write but can never postpone it forever.
 function saveStore() {
-  // Debounced async save to prevent write-amplification DoS
-  if (saveDebounce) {
-    clearTimeout(saveDebounce);
-  }
-  saveDebounce = setTimeout(() => {
-    try {
-      fs.writeFileSync(`${STORE_FILE}.tmp`, JSON.stringify(store, null, 2));
-      fs.renameSync(`${STORE_FILE}.tmp`, STORE_FILE);
-    } catch (err) {
-      console.error('Failed to save store:', err);
-    }
-  }, SAVE_DEBOUNCE_MS);
-  // Cap out: clearTimeout ensures single pending save
+  if (!saveTimer) saveTimer = setTimeout(writeStore, SAVE_DELAY_MS);
 }
 
-function forceSaveStore() {
-  if (saveDebounce) {
-    clearTimeout(saveDebounce);
-    saveDebounce = null;
+// Snapshot now, write off the event loop. Writes never overlap: a request made during a
+// write runs right after it. Files are created owner-only (0600) and swapped in atomically.
+function writeStore() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (writing) {
+    writeQueued = true;
+    return writing;
   }
-  try {
-    fs.writeFileSync(`${STORE_FILE}.tmp`, JSON.stringify(store, null, 2));
-    fs.renameSync(`${STORE_FILE}.tmp`, STORE_FILE);
-  } catch (err) {
-    console.error('Failed to force save store:', err);
-  }
+  const payload = serializeStore();
+  const tmp = `${STORE_FILE}.tmp`;
+  writing = fs.promises.writeFile(tmp, payload, { mode: 0o600 })
+    .then(() => fs.promises.rename(tmp, STORE_FILE))
+    .catch((error) => {
+      console.error('Failed to save store:', error);
+      saveStore(); // try again shortly
+    })
+    .finally(() => {
+      writing = null;
+      if (writeQueued) {
+        writeQueued = false;
+        writeStore();
+      }
+    });
+  return writing;
 }
 
-// Build product index after load
+// Blocking write for startup and shutdown. Uses its own temp file so it can never
+// interleave with an async write that is still in flight.
+function writeStoreSync() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  const tmp = `${STORE_FILE}.tmp-sync`;
+  fs.writeFileSync(tmp, serializeStore(), { mode: 0o600 });
+  fs.renameSync(tmp, STORE_FILE);
+}
+
+// Indexes for hot lookups (performance: avoid O(n) scans on every request, P5)
 store.products.forEach((p) => productsIndex.set(p.id, p));
+const usersById = new Map(store.users.map((user) => [user.id, user]));
+
+// Unknown-email sign-ins are checked against this so they take as long as real ones
+// (no account enumeration by timing). Computed once here, never per request.
+const DUMMY_PASSWORD_HASH = security.hashPasswordSync(randomBytes(16).toString('hex'));
 
 /* Security: resource caps + TTL sweepers (S6) */
 
@@ -202,10 +262,6 @@ function enforceResourceCaps() {
   // Cap visual searches
   if (store.visualSearches.length > MAX_VISUAL_SEARCHES) {
     store.visualSearches = store.visualSearches.slice(0, MAX_VISUAL_SEARCHES);
-  }
-  // Cap orders
-  if (store.orders.length > MAX_ORDERS) {
-    store.orders = store.orders.slice(0, MAX_ORDERS);
   }
   // Delete old search history (TTL)
   const now = Date.now();
@@ -225,15 +281,22 @@ function enforceResourceCaps() {
 
 // Run caps sweeper every minute
 setInterval(() => {
-  const wasCapped = (arr, max) => arr.length > max;
-  if (wasCapped(store.visualSearches, MAX_VISUAL_SEARCHES) ||
-      wasCapped(store.orders, MAX_ORDERS) ||
-      store.searchHistory && Object.keys(store.searchHistory).length > MAX_SEARCH_HISTORY_KEYS) {
+  if (store.visualSearches.length > MAX_VISUAL_SEARCHES ||
+      Object.keys(store.searchHistory).length > MAX_SEARCH_HISTORY_KEYS) {
     enforceResourceCaps();
-    forceSaveStore();
+    saveStore();
   }
-  // Forget login counters that are unlocked and have been quiet for a while
+  // Drop expired sessions so they don't pile up in the data file
   const now = Date.now();
+  let expired = 0;
+  for (const [key, session] of Object.entries(store.sessions)) {
+    if (!session.createdAt || now - new Date(session.createdAt).getTime() >= SESSION_AGE * 1000) {
+      delete store.sessions[key];
+      expired += 1;
+    }
+  }
+  if (expired) saveStore();
+  // Forget login counters that are unlocked and have been quiet for a while
   for (const [key, entry] of loginThrottle) {
     if (entry.lockedUntil <= now && now - entry.lastAttempt > LOGIN_THROTTLE_FORGET_MS) loginThrottle.delete(key);
   }
@@ -286,22 +349,24 @@ function securityHeaders(res) {
 
 function context(req, res) {
   const cookies = parseCookies(req.headers.cookie || '');
-  const rawSession = store.sessions[cookies.tmall_session];
+  // Sessions are stored under the SHA-256 of the cookie token, never the token itself.
+  const sessionKey = cookies.tmall_session ? security.hashSessionToken(cookies.tmall_session) : null;
+  const rawSession = sessionKey ? store.sessions[sessionKey] : null;
   const session = rawSession && rawSession.createdAt && (Date.now() - new Date(rawSession.createdAt).getTime() < SESSION_AGE * 1000)
     ? rawSession
     : null;
   if (rawSession && !session) {
     // Expire stale session proactively
-    delete store.sessions[cookies.tmall_session];
-    forceSaveStore();
+    delete store.sessions[sessionKey];
+    saveStore();
   }
-  const user = session ? store.users.find((u) => u.id === session.userId) : null;
+  const user = session ? usersById.get(session.userId) || null : null;
   let guestId = cookies.tmall_guest;
   if (!guestId) {
     guestId = `g_${randomBytes(10).toString('hex')}`;
     addCookie(res, `tmall_guest=${guestId}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=31536000`);
   }
-  return { user, guestId, ownerId: user ? `u_${user.id}` : guestId, session, sessionToken: session ? cookies.tmall_session : null };
+  return { user, guestId, ownerId: user ? `u_${user.id}` : guestId, session, sessionKey: session ? sessionKey : null };
 }
 
 // Browsers send Origin even on same-origin POST/PUT/DELETE, so the page's own
@@ -359,27 +424,13 @@ function mergeGuestInto(user, ctx) {
   });
 }
 
-function hashPassword(password) {
-  const salt = randomBytes(16).toString('hex');
-  return `${salt}:${scryptSync(password, salt, 64).toString('hex')}`;
-}
-
-function verifyPassword(password, stored) {
-  const [salt, hash] = String(stored).split(':');
-  if (!salt || !hash) return false;
-  const actual = scryptSync(password, salt, 64);
-  const expected = Buffer.from(hash, 'hex');
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
-// Security: async scrypt for login to avoid blocking event loop on CPU-bound hash
-const scryptAsync = promisify(require('node:crypto').scrypt);
-async function verifyPasswordAsync(password, stored) {
-  const [salt, hash] = String(stored).split(':');
-  if (!salt || !hash) return false;
-  const actual = await scryptAsync(password, salt, 64);
-  const expected = Buffer.from(hash, 'hex');
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+// Issues a session: the browser gets the random token, the store keeps only its hash.
+function startSession(res, req, user) {
+  // Session rotation on sign-in (S6): drop this user's older sessions
+  Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
+  const token = security.newSessionToken();
+  store.sessions[security.hashSessionToken(token)] = { userId: user.id, createdAt: new Date().toISOString() };
+  addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
 }
 
 /* ---------- login throttling ---------- */
@@ -644,21 +695,21 @@ async function handleApi(req, res, url) {
     if (cleanPassword.length < 6 || cleanPassword.length > MAX_PASSWORD_LEN) return json(res, 400, { error: 'Password must be 6–256 characters' });
     if (store.users.some((u) => u.email === cleanEmail)) return json(res, 409, { error: 'That email is already in use' });
 
+    const passwordHash = await security.hashPassword(cleanPassword); // off the event loop
+    // Re-check after the await: a parallel request may have registered this email meanwhile.
+    if (store.users.some((u) => u.email === cleanEmail)) return json(res, 409, { error: 'That email is already in use' });
     const user = {
       id: `u_${Date.now().toString(36)}_${randomBytes(8).toString('hex')}`, // I4 - more entropy
       name: cleanName,
       email: cleanEmail,
-      passwordHash: hashPassword(cleanPassword),
+      passwordHash,
       createdAt: new Date().toISOString(),
     };
     store.users.push(user);
+    usersById.set(user.id, user);
     mergeGuestInto(user, ctx);
-    // Session rotation on privilege escalation (S6)
-    Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
-    const token = randomBytes(24).toString('hex');
-    store.sessions[token] = { userId: user.id, createdAt: new Date().toISOString() };
+    startSession(res, req, user);
     saveStore();
-    addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
     return json(res, 201, { user: publicUser(user) });
   }
 
@@ -675,28 +726,32 @@ async function handleApi(req, res, url) {
     }
     recordLoginAttempt(throttleKeys);
 
-    // Security: verify password with timing-attack defense — always run scrypt even for bad emails (S2)
-    const hashToCheck = user ? user.passwordHash : hashPassword('definitely-not-a-real-password');
-    const passwordOk = await verifyPasswordAsync(String(password || ''), hashToCheck);
+    // Security: same work for every email (S2): unknown emails are checked against a hash
+    // precomputed at startup, and scrypt runs off the event loop, so no request can stall the server.
+    const cleanPassword = String(password || '');
+    const passwordOk = cleanPassword.length <= MAX_PASSWORD_LEN
+      && await security.verifyPassword(cleanPassword, user ? user.passwordHash : DUMMY_PASSWORD_HASH);
     if (!user || !passwordOk) {
       return json(res, 401, { error: 'Incorrect email or password' });
     }
     clearLoginAttempts(throttleKeys);
 
-    // Session rotation (privilege escalation)
-    Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
+    // Upgrade hashes made with an older format or cost, in the background (sign-in isn't delayed).
+    if (security.needsRehash(user.passwordHash)) {
+      security.hashPassword(cleanPassword)
+        .then((upgraded) => { user.passwordHash = upgraded; saveStore(); })
+        .catch((error) => console.error('Password rehash failed:', error));
+    }
 
-    const token = randomBytes(24).toString('hex');
-    store.sessions[token] = { userId: user.id, createdAt: new Date().toISOString() };
+    startSession(res, req, user);
     mergeGuestInto(user, ctx);
     saveStore();
-    addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
     return json(res, 200, { user: publicUser(user), cart: getCart(`u_${user.id}`).length });
   }
 
   if (resource === 'auth' && rawId === 'logout' && method === 'POST') {
-    if (ctx.sessionToken) {
-      delete store.sessions[ctx.sessionToken];
+    if (ctx.sessionKey) {
+      delete store.sessions[ctx.sessionKey];
       saveStore();
     }
     addCookie(res, `tmall_session=; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=0`);
@@ -1287,21 +1342,29 @@ function serveStatic(req, res, url) {
     return;
   }
 
-  const isUpload = pathname.startsWith('/uploads/');
-  const base = isUpload ? UPLOAD_DIR : ROOT;
-  const relative = isUpload ? pathname.slice('/uploads/'.length) : `.${pathname}`;
-  const filePath = path.resolve(base, relative);
-
-  if (filePath !== base && !filePath.startsWith(base + path.sep)) {
-    res.writeHead(403).end('Forbidden');
+  // Security: serve an ALLOWLIST — the storefront (src/), the entry page and uploaded search
+  // images — and nothing else. The old blocklist compared 'data' case-sensitively, so on
+  // case-insensitive disks (macOS, Windows) /DATA/store.json and /SERVER.JS were downloadable.
+  let base;
+  let relative;
+  if (pathname === '/index.html') {
+    base = ROOT;
+    relative = 'index.html';
+  } else if (pathname.startsWith('/src/')) {
+    base = PUBLIC_DIR;
+    relative = pathname.slice('/src/'.length);
+  } else if (pathname.startsWith('/uploads/')) {
+    base = UPLOAD_DIR;
+    relative = pathname.slice('/uploads/'.length);
+  } else {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found');
     return;
   }
-  if (!isUpload) {
-    const rel = path.relative(ROOT, filePath);
-    if (rel.startsWith('data') || rel.startsWith('.git') || rel === 'server.js') {
-      res.writeHead(403).end('Forbidden');
-      return;
-    }
+  const filePath = path.resolve(base, relative);
+  // Refuse anything that resolves outside its folder (e.g. /src/..%2f..%2fdata/store.json)
+  if (!filePath.startsWith(base + path.sep)) {
+    res.writeHead(403).end('Forbidden');
+    return;
   }
 
   fs.stat(filePath, (err, stat) => {
@@ -1368,8 +1431,40 @@ server.headersTimeout = 30000;
 server.requestTimeout = 30000;
 server.maxConnections = 1000;
 
+server.on('error', (error) => {
+  console.error(error.code === 'EADDRINUSE'
+    ? `Cannot start: port ${PORT} is already in use. Stop the other server or pick another port, e.g. PORT=4000 npm start`
+    : `Cannot start: ${error.message}`);
+  process.exit(1);
+});
+
 server.listen(PORT, () => {
-  console.log(`Tmall clone running at http://localhost:${PORT}`);
+  console.log(`Tmall clone running at http://localhost:${server.address().port}`);
   refreshAllReviewStats(); // Precompute review stats map (P1)
-  forceSaveStore(); // Force-save new store after load
+  writeStoreSync(); // persist load-time migrations (hashed session keys, encryption, admin)
+});
+
+/* ---------- shutdown: never lose the last changes ---------- */
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received: saving data and stopping`);
+  server.close(); // stop accepting connections
+  while (writing) await writing; // let an in-flight write finish first
+  try {
+    writeStoreSync();
+  } catch (error) {
+    console.error('Final save failed:', error);
+    process.exitCode = 1;
+  }
+  process.exit();
+}
+process.on('SIGINT', () => shutdown('SIGINT')); // Ctrl+C
+process.on('SIGTERM', () => shutdown('SIGTERM')); // hosting platforms, docker stop
+process.on('uncaughtException', (error) => {
+  console.error('Uncaught exception, saving data before exit:', error);
+  try { writeStoreSync(); } catch (saveError) { console.error('Emergency save failed:', saveError); }
+  process.exit(1);
 });
