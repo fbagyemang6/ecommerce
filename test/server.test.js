@@ -206,3 +206,265 @@ test('encrypts the data file at rest when STORE_ENCRYPTION_KEY is set', async (t
   assert.equal(weakKey.code, 1);
   assert.match(weakKey.output, /32 random bytes/);
 });
+
+/* ---------- limits, uploads, reviews, coupons and cart prices ---------- */
+
+const PNG_1PX = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const seedProducts = () => JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'products.json'), 'utf8'));
+const uploadFile = (prefix, extension = 'png') => `${prefix}-${randomBytes(6).toString('hex')}.${extension}`;
+
+async function getJson(base, route, cookie) {
+  return (await fetch(`${base}${route}`, { headers: cookie ? { Cookie: cookie } : {} })).json();
+}
+
+// Polls until check() is true, for work the server finishes in the background.
+async function waitFor(check, what, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((done) => setTimeout(done, 25));
+  }
+}
+
+async function signUp(base, name, email) {
+  const response = await post(base, '/api/auth/register', { name, email, password: 'secret12' });
+  assert.equal(response.status, 201, `sign-up for ${email}`);
+  return sessionCookie(response);
+}
+
+const seededUser = (id, name) => ({
+  id, name, email: `${id}@example.com`, passwordHash: security.hashPasswordSync('secret12'), createdAt: new Date().toISOString(),
+});
+
+test('allows 5 new accounts per network per hour, and mistakes do not count', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  assert.equal((await post(app.base, '/api/auth/register', { name: 'Typo', email: 'typo@example.com', password: '123' })).status, 400);
+  for (let i = 1; i <= 5; i += 1) await signUp(app.base, `Shopper ${i}`, `shopper${i}@example.com`);
+  assert.equal((await post(app.base, '/api/auth/register', { name: 'Again', email: 'shopper1@example.com', password: 'secret12' })).status, 409);
+
+  const sixth = await post(app.base, '/api/auth/register', { name: 'Shopper 6', email: 'shopper6@example.com', password: 'secret12' });
+  assert.equal(sixth.status, 429);
+  assert.ok(Number(sixth.headers.get('retry-after')) > 3000, 'the wait should be most of an hour');
+  assert.match((await sixth.json()).error, /^Too many new accounts from your network\. Try again in \d+ minutes\.$/);
+  // Existing customers are unaffected
+  assert.equal((await post(app.base, '/api/auth/login', { email: 'shopper1@example.com', password: 'secret12' })).status, 200);
+  await app.stop();
+});
+
+test('photo searches: 20 per network per 10 minutes, real images only, oldest photos deleted with their searches', async (t) => {
+  const dataDir = tempDataDir(t);
+  const uploads = path.join(dataDir, 'uploads');
+  fs.mkdirSync(uploads);
+  // A full history of 500 searches, newest first, each with its photo on disk.
+  const seeded = Array.from({ length: 500 }, (_, i) => {
+    const name = uploadFile(`s${i.toString(36)}`);
+    fs.writeFileSync(path.join(uploads, name), 'x');
+    return { id: `VS${i}`, ownerId: 'g_seed', createdAt: new Date(Date.now() - i * 1000).toISOString(), imageUrl: `/uploads/${name}`, palette: [], category: '', matches: [] };
+  });
+  const products = seedProducts();
+  products[0].img = seeded[499].imageUrl; // an admin reused the oldest photo as a product image
+  seedStore(dataDir, { products, visualSearches: seeded });
+  const app = await startServer(t, dataDir);
+  const exists = (url) => fs.existsSync(path.join(uploads, path.basename(url)));
+
+  const fake = await post(app.base, '/api/visual-search', { image: `data:image/png;base64,${Buffer.from('<html>not a photo</html>').toString('base64')}` });
+  assert.equal(fake.status, 400);
+  assert.match((await fake.json()).error, /not a PNG, JPG or WebP image/);
+
+  const mine = [];
+  for (let i = 2; i <= 20; i += 1) { // the fake used the first of the 20
+    const response = await post(app.base, '/api/visual-search', { image: PNG_1PX, palette: ['#ffffff'] });
+    assert.equal(response.status, 201, `photo search ${i} of 20`);
+    mine.push((await response.json()).imageUrl);
+  }
+  const blocked = await post(app.base, '/api/visual-search', { image: PNG_1PX });
+  assert.equal(blocked.status, 429);
+  assert.ok(Number(blocked.headers.get('retry-after')) > 0);
+
+  // Each new search pushed out the oldest one, and its photo went with it...
+  const pushedOut = seeded.slice(481);
+  await waitFor(() => pushedOut.slice(0, -1).every((s) => !exists(s.imageUrl)), 'the oldest photos to be deleted');
+  // ...except a photo a product still shows
+  assert.ok(exists(seeded[499].imageUrl), 'deleted a photo used as a product image');
+  assert.ok(seeded.slice(0, 481).every((s) => exists(s.imageUrl)), 'deleted the photo of a search that was kept');
+  assert.ok(mine.every(exists), 'a new photo is missing');
+
+  await app.stop();
+  const store = JSON.parse(readStore(dataDir));
+  assert.equal(store.visualSearches.length, 500);
+  assert.deepEqual(store.visualSearches.slice(0, 19).map((s) => s.imageUrl), [...mine].reverse());
+});
+
+test('at startup, deletes upload files nothing refers to, and nothing else', async (t) => {
+  const dataDir = tempDataDir(t);
+  const uploads = path.join(dataDir, 'uploads');
+  fs.mkdirSync(uploads);
+  const searchPhoto = uploadFile('a');
+  const productPhoto = uploadFile('b', 'jpg');
+  const orphan = uploadFile('c', 'webp');
+  const notOurs = ['notes.txt', 'Holiday.PNG', 'backup-1.png'];
+  for (const name of [searchPhoto, productPhoto, orphan, ...notOurs]) fs.writeFileSync(path.join(uploads, name), 'x');
+  const products = seedProducts();
+  products[0].img = `/uploads/${productPhoto}`;
+  seedStore(dataDir, {
+    products,
+    visualSearches: [{ id: 'VS1', ownerId: 'g_x', createdAt: new Date().toISOString(), imageUrl: `/uploads/${searchPhoto}`, palette: [], category: '', matches: [] }],
+  });
+
+  const app = await startServer(t, dataDir);
+  const exists = (name) => fs.existsSync(path.join(uploads, name));
+  await waitFor(() => !exists(orphan), 'the unused upload to be deleted');
+  for (const name of [searchPhoto, productPhoto, ...notOurs]) assert.ok(exists(name), `${name} was deleted`);
+  await app.stop();
+});
+
+test('one review per customer per product: writing again updates it', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const cookie = await signUp(app.base, 'Adwoa', 'adwoa@example.com');
+
+  assert.equal((await post(app.base, '/api/products/8/reviews', { rating: 5, title: 'Great', body: 'Love it' }, cookie)).status, 201);
+  const again = await post(app.base, '/api/products/8/reviews', { rating: 2, title: 'Changed my mind', body: 'It broke after a week' }, cookie);
+  assert.equal(again.status, 200);
+  assert.equal((await again.json()).updated, true);
+
+  const result = await getJson(app.base, '/api/products/8/reviews');
+  assert.equal(result.reviews.length, 1);
+  assert.deepEqual([result.reviewCount, result.rating, result.reviews[0].body], [1, 2, 'It broke after a week']);
+  assert.equal((await getJson(app.base, '/api/products/8')).reviewCount, 1);
+  assert.equal((await post(app.base, '/api/products/9999/reviews', { rating: 5, body: 'No such product' }, cookie)).status, 404);
+  await app.stop();
+  assert.equal(JSON.parse(readStore(dataDir)).reviews.length, 1);
+});
+
+test("merges duplicate reviews saved by older versions, keeping each customer's newest", async (t) => {
+  const dataDir = tempDataDir(t);
+  const review = (id, ownerId, rating, minutesAgo) => ({
+    id, productId: 8, ownerId, ownerName: ownerId, rating, title: '', body: `${id} text`, verified: false,
+    createdAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+  });
+  seedStore(dataDir, { reviews: [review('R1', 'u_a', 5, 30), review('R2', 'u_a', 5, 20), review('R3', 'u_a', 1, 10), review('R4', 'u_b', 4, 5)] });
+  const app = await startServer(t, dataDir);
+  const result = await getJson(app.base, '/api/products/8/reviews');
+  assert.deepEqual(result.reviews.map((r) => r.id).sort(), ['R3', 'R4']);
+  assert.deepEqual([result.reviewCount, result.rating], [2, 2.5]);
+  await app.stop();
+});
+
+test('coupons: reward codes cannot be typed in, and WELCOME20 needs an account and works once', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const check = async (code, cookie) => (await post(app.base, '/api/coupons/validate', { code, subtotal: 189 }, cookie)).json();
+
+  for (const code of ['SAVE10', 'FREESHIP', 'save10', 'NOPE']) {
+    assert.deepEqual(await check(code), { valid: false, error: 'That coupon code was not recognised' }, code);
+  }
+  assert.equal((await check('WELCOME20')).error, 'Sign in to use WELCOME20');
+  const listed = await getJson(app.base, '/api/coupons');
+  assert.deepEqual(listed.coupons.map((c) => c.code), ['WELCOME20']);
+  assert.deepEqual(listed.mine, []);
+
+  const cookie = await signUp(app.base, 'Kwame', 'kwame@example.com');
+  assert.deepEqual(await check('welcome20', cookie).then((r) => [r.valid, r.discount]), [true, 37.8]);
+  const buy = async () => {
+    assert.equal((await post(app.base, '/api/cart', { id: 28, quantity: 1 }, cookie)).status, 200);
+    return post(app.base, '/api/checkout', { code: 'WELCOME20' }, cookie);
+  };
+  const first = await buy();
+  assert.equal(first.status, 201);
+  assert.equal((await first.json()).discount, 37.8);
+  const second = await buy();
+  assert.equal(second.status, 400);
+  assert.equal((await second.json()).error, "You've already used WELCOME20");
+  assert.equal((await check('WELCOME20', cookie)).error, "You've already used WELCOME20");
+  await app.stop();
+});
+
+test('reward coupons are personal: only the owner can use one, and only once', async (t) => {
+  const dataDir = tempDataDir(t);
+  seedStore(dataDir, { users: [seededUser('ama', 'Ama'), seededUser('kojo', 'Kojo')], points: { u_ama: 1000 } });
+  const app = await startServer(t, dataDir);
+  const signIn = async (email) => sessionCookie(await post(app.base, '/api/auth/login', { email, password: 'secret12' }));
+  const ama = await signIn('ama@example.com');
+  const kojo = await signIn('kojo@example.com');
+  const check = async (code, cookie) => (await post(app.base, '/api/coupons/validate', { code, subtotal: 189 }, cookie)).json();
+  const redeem = async (rewardId) => (await post(app.base, '/api/rewards/redeem', { rewardId }, ama)).json();
+  const buy = async (code, extra = {}) => {
+    await post(app.base, '/api/cart', { id: 28, quantity: 1 }, ama);
+    return post(app.base, '/api/checkout', { code, ...extra }, ama);
+  };
+
+  const save10 = await redeem('R_SAVE10');
+  assert.match(save10.code, /^SAVE10-[0-9A-F]{10}$/);
+  assert.equal(save10.points, 800);
+  assert.deepEqual((await getJson(app.base, '/api/coupons', ama)).mine, [{ code: save10.code, label: '¥10 off coupon' }]);
+
+  assert.equal((await check(save10.code, kojo)).error, 'That coupon code was not recognised');
+  assert.equal((await check(save10.code)).error, 'That coupon code was not recognised');
+  assert.equal((await check(save10.code.toLowerCase(), ama)).discount, 10);
+
+  assert.equal((await (await buy(save10.code)).json()).discount, 10);
+  const reuse = await buy(save10.code);
+  assert.equal(reuse.status, 400);
+  assert.equal((await reuse.json()).error, 'That coupon has already been used');
+  assert.deepEqual((await getJson(app.base, '/api/coupons', ama)).mine, []);
+
+  // A free-shipping reward waives even the express fee
+  const freeShip = await redeem('R_FREESHIP');
+  const order = await (await buy(freeShip.code, { delivery: 'express' })).json();
+  assert.deepEqual([order.delivery.key, order.shipping], ['express', 0]);
+  await app.stop();
+});
+
+test('upgrades coupon data: old reward codes become personal codes, and past WELCOME20 orders count', async (t) => {
+  const dataDir = tempDataDir(t);
+  seedStore(dataDir, {
+    users: [seededUser('esi', 'Esi')],
+    coupons: [{ code: 'SAVE10', type: 'fixed', value: 10, minSubtotal: 50, label: 'stale copy' }],
+    redemptions: { u_esi: [{ id: 'R_SAVE10', code: 'SAVE10', label: '¥10 off coupon', createdAt: new Date().toISOString() }] },
+    orders: [{ id: 'TM1', ownerId: 'u_esi', items: [], coupon: 'WELCOME20', total: 80, status: 'Delivered' }],
+  });
+  const myCodes = async () => {
+    const app = await startServer(t, dataDir);
+    const esi = sessionCookie(await post(app.base, '/api/auth/login', { email: 'esi@example.com', password: 'secret12' }));
+    const { mine } = await getJson(app.base, '/api/coupons', esi);
+    const validate = async (code) => (await post(app.base, '/api/coupons/validate', { code, subtotal: 60 }, esi)).json();
+    const results = { mine, personal: await validate(mine[0]?.code), shared: await validate('SAVE10'), welcome: await validate('WELCOME20') };
+    await app.stop();
+    return results;
+  };
+
+  const first = await myCodes();
+  assert.equal(first.mine.length, 1);
+  assert.match(first.mine[0].code, /^SAVE10-[0-9A-F]{10}$/);
+  assert.equal(first.personal.valid, true);
+  assert.equal(first.shared.valid, false);
+  assert.equal(first.welcome.error, "You've already used WELCOME20", 'an order placed before the upgrade should count');
+  // The upgrade runs on every start: it must not issue a new code the second time
+  assert.deepEqual((await myCodes()).mine, first.mine);
+});
+
+test("carts charge today's price, and drop products that were deleted", async (t) => {
+  const dataDir = tempDataDir(t);
+  seedStore(dataDir, {
+    carts: {
+      g_shopper: [
+        { id: 28, name: 'Old name', price: 1, img: '', tag: '', quantity: 2 }, // price changed after it was added
+        { id: 9999, name: 'Gone', price: 5, img: '', tag: '', quantity: 1 }, // product deleted since
+      ],
+    },
+  });
+  const live = seedProducts().find((p) => p.id === 28);
+  const app = await startServer(t, dataDir);
+  const cookie = 'tmall_guest=g_shopper';
+
+  const cart = await getJson(app.base, '/api/cart', cookie);
+  assert.deepEqual(cart.items.map((item) => [item.id, item.name, item.price]), [[28, live.name, live.price]]);
+  assert.equal(cart.subtotal, live.price * 2);
+  const order = await post(app.base, '/api/checkout', {}, cookie);
+  assert.equal(order.status, 201);
+  const placed = await order.json();
+  assert.deepEqual([placed.subtotal, placed.items.length], [live.price * 2, 1]);
+  await app.stop();
+});
