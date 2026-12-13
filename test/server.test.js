@@ -21,7 +21,7 @@ function tempDataDir(t) {
 
 function serverEnv(dataDir, extra = {}) {
   const env = { ...process.env, PORT: '0', DATA_DIR: dataDir, ...extra };
-  for (const key of ['STORE_ENCRYPTION_KEY', 'STORE_ENCRYPTION_KEY_PREVIOUS', 'TRUST_PROXY', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'ORIGIN_WHITELIST', 'NODE_ENV']) {
+  for (const key of ['STORE_ENCRYPTION_KEY', 'STORE_ENCRYPTION_KEY_PREVIOUS', 'TRUST_PROXY', 'ADMIN_2FA', 'PUBLIC_URL', 'ADMIN_EMAIL', 'ADMIN_PASSWORD', 'ORIGIN_WHITELIST', 'NODE_ENV']) {
     if (!(key in extra)) delete env[key];
   }
   return env;
@@ -40,6 +40,7 @@ function startServer(t, dataDir, extraEnv) {
       if (match) {
         resolve({
           base: `http://localhost:${match[1]}`,
+          output: () => output,
           stop: (signal = 'SIGTERM') => { child.kill(signal); return exited; },
         });
       }
@@ -235,6 +236,24 @@ async function signUp(base, name, email) {
 const seededUser = (id, name) => ({
   id, name, email: `${id}@example.com`, passwordHash: security.hashPasswordSync('secret12'), createdAt: new Date().toISOString(),
 });
+
+// What an authenticator app would show `offset` steps (30 s each) from now.
+const totpNow = (secret, offset = 0) => security.totpCode(secret, security.totpCounter() + offset);
+
+// Turns on two-factor sign-in for the signed-in account; the session counts as verified.
+async function enableTwoFactor(base, cookie) {
+  const setup = await (await post(base, '/api/auth/2fa/setup', {}, cookie)).json();
+  const enabled = await post(base, '/api/auth/2fa/enable', { code: totpNow(setup.secret) }, cookie);
+  assert.equal(enabled.status, 200, 'enabling two-factor');
+  return { secret: setup.secret, backupCodes: (await enabled.json()).backupCodes };
+}
+
+// Signs the configured admin in and turns two-factor on, so the dashboard opens.
+async function signInAdmin(base) {
+  const cookie = sessionCookie(await post(base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const { secret } = await enableTwoFactor(base, cookie);
+  return { cookie, secret };
+}
 
 test('allows 5 new accounts per network per hour, and mistakes do not count', async (t) => {
   const dataDir = tempDataDir(t);
@@ -476,7 +495,7 @@ test('admin order status: one route answers PATCH (and PUT for older clients), c
   const orders = Array.from({ length: 3 }, (_, i) => ({ id: `TM${i}`, ownerId: 'g_x', items: [], total: 1, status: i ? 'Confirmed' : 'Shipped' }));
   seedStore(dataDir, { orders });
   const app = await startServer(t, dataDir, { ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'long-admin-secret' });
-  const admin = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const { cookie: admin } = await signInAdmin(app.base);
   const customer = await signUp(app.base, 'Efua', 'efua@example.com');
   const setStatus = (method, id, status, cookie) => fetch(`${app.base}/api/admin/orders/${id}`, {
     method, headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ status }),
@@ -591,14 +610,14 @@ test('security log: sign-ins, failures and admin actions are recorded, and tampe
   let app = await startServer(t, dataDir, adminEnv);
   const customer = await signUp(app.base, 'Esi', 'esi@example.com');
   await post(app.base, '/api/auth/login', { email: 'esi@example.com', password: 'not-her-password' });
-  const admin = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const { cookie: admin, secret } = await signInAdmin(app.base);
   await fetch(`${app.base}/api/admin/products/1`, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: admin }, body: JSON.stringify({ stock: 7 }),
   });
   assert.equal((await fetch(`${app.base}/api/admin/security-events`, { headers: { Cookie: customer } })).status, 403);
   const log = await getJson(app.base, '/api/admin/security-events', admin);
   assert.equal(log.intact, true);
-  assert.deepEqual(log.events.map((e) => e.type), ['admin_stock', 'sign_in', 'sign_in_failed', 'account_created']);
+  assert.deepEqual(log.events.map((e) => e.type), ['admin_stock', 'two_factor_enabled', 'sign_in', 'sign_in_failed', 'account_created']);
   assert.equal(log.events[0].to, 7);
   assert.equal(JSON.stringify(log).includes('not-her-password'), false, 'a password was logged');
   await app.stop();
@@ -608,7 +627,8 @@ test('security log: sign-ins, failures and admin actions are recorded, and tampe
   store.securityEvents.find((e) => e.type === 'sign_in_failed').email = 'someone-else@example.com';
   fs.writeFileSync(path.join(dataDir, 'store.json'), JSON.stringify(store));
   app = await startServer(t, dataDir, adminEnv);
-  const relogin = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const step1 = await (await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' })).json();
+  const relogin = sessionCookie(await post(app.base, '/api/auth/2fa/verify', { challenge: step1.challenge, code: totpNow(secret, 1) }));
   const tampered = await getJson(app.base, '/api/admin/security-events', relogin);
   assert.equal(tampered.intact, false);
   assert.equal(tampered.brokenAt, 1);
@@ -695,4 +715,141 @@ test('saved locks and limits that have run out are dropped at startup; live ones
   assert.deepEqual(saved.actions.map(([key]) => key), ['signup:live']);
   assert.deepEqual(saved.login.map(([key]) => key), ['ip:locked']);
   assert.equal(saved.login[0][1].attempts, 9);
+});
+
+/* ---------- two-factor sign-in, password reset, encrypted photos ---------- */
+
+test('two-factor sign-in: password then code; codes cannot be reused; backup codes work once', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const cookie = await signUp(app.base, 'Kojo', 'kojo@example.com');
+  // A setup that is never confirmed changes nothing.
+  await post(app.base, '/api/auth/2fa/setup', {}, cookie);
+  assert.equal((await post(app.base, '/api/auth/2fa/enable', { code: '000000' }, cookie)).status, 400);
+  assert.equal((await getJson(app.base, '/api/auth/2fa', cookie)).enabled, false);
+  const { secret, backupCodes } = await enableTwoFactor(app.base, cookie);
+  assert.equal(backupCodes.length, 10);
+
+  const login = async () => (await post(app.base, '/api/auth/login', { email: 'kojo@example.com', password: 'secret12' })).json();
+  const verify = (challenge, code) => post(app.base, '/api/auth/2fa/verify', { challenge, code });
+
+  const first = await login();
+  assert.equal(first.twoFactorRequired, true);
+  assert.equal(first.user, undefined, 'signed in before the code');
+  assert.equal((await verify(first.challenge, '123456')).status, 401);
+  const ok = await verify(first.challenge, totpNow(secret, 1));
+  assert.equal(ok.status, 200);
+  assert.ok(sessionCookie(ok));
+  assert.equal((await verify(first.challenge, totpNow(secret, 1))).status, 401, 'challenge usable twice');
+
+  // The same code again (e.g. seen over a shoulder) is refused even with a fresh password step.
+  const second = await login();
+  assert.equal((await verify(second.challenge, totpNow(secret, 1))).status, 401, 'code replay accepted');
+  // A backup code works once.
+  assert.equal((await verify(second.challenge, backupCodes[0].toUpperCase())).status, 200);
+  const third = await login();
+  assert.equal((await verify(third.challenge, backupCodes[0])).status, 401, 'backup code reused');
+
+  // Guessing codes runs into the limits: after 5 wrong codes even a right one is refused
+  // (the challenge is used up, or the sign-in lockout has started, whichever comes first).
+  const fourth = await login();
+  for (let i = 0; i < 5; i += 1) await verify(fourth.challenge, '000000');
+  const afterGuesses = await verify(fourth.challenge, backupCodes[1]);
+  assert.notEqual(afterGuesses.status, 200, 'a code was accepted after 5 wrong guesses');
+  assert.ok([401, 429].includes(afterGuesses.status));
+  await app.stop();
+  const saved = JSON.stringify(JSON.parse(readStore(dataDir)).users[0].twoFactor.backupCodes);
+  assert.equal(backupCodes.some((code) => saved.includes(code) || saved.includes(code.replace('-', ''))), false, 'backup codes stored in the clear');
+});
+
+test('admins must use two-factor sign-in before the dashboard opens', async (t) => {
+  const dataDir = tempDataDir(t);
+  const adminEnv = { ADMIN_EMAIL: 'admin@example.com', ADMIN_PASSWORD: 'long-admin-secret' };
+  let app = await startServer(t, dataDir, adminEnv);
+  const plain = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  const refused = await fetch(`${app.base}/api/admin/stats`, { headers: { Cookie: plain } });
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json()).code, 'two_factor_required');
+  const { secret } = await enableTwoFactor(app.base, plain);
+  assert.equal((await fetch(`${app.base}/api/admin/stats`, { headers: { Cookie: plain } })).status, 200);
+
+  // Turning it off needs the password and a code, and closes the dashboard again.
+  assert.equal((await post(app.base, '/api/auth/2fa/disable', { password: 'long-admin-secret', code: '000000' }, plain)).status, 401);
+  assert.equal((await post(app.base, '/api/auth/2fa/disable', { password: 'long-admin-secret', code: totpNow(secret, 1) }, plain)).status, 200);
+  assert.equal((await fetch(`${app.base}/api/admin/stats`, { headers: { Cookie: plain } })).status, 403);
+  await app.stop();
+
+  // ADMIN_2FA=off restores the old behaviour for local experiments.
+  app = await startServer(t, dataDir, { ...adminEnv, ADMIN_2FA: 'off' });
+  const relaxed = sessionCookie(await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' }));
+  assert.equal((await fetch(`${app.base}/api/admin/stats`, { headers: { Cookie: relaxed } })).status, 200);
+  await app.stop();
+});
+
+test('forgot password: same answer for any email; the link works once, for one account, and signs out everywhere', async (t) => {
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir, { PUBLIC_URL: 'https://shop.example.com/' });
+  const oldSession = await signUp(app.base, 'Abena', 'abena@example.com');
+  const ask = (email, headers = {}) => fetch(`${app.base}/api/auth/forgot`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ email }),
+  });
+  const known = await (await ask('abena@example.com', { Host: 'evil.example' })).json();
+  const unknown = await (await ask('nobody@example.com')).json();
+  assert.deepEqual(known, unknown, 'the answer reveals whether an account exists');
+  await waitFor(() => /#reset=/.test(app.output()), 'the reset link');
+  const link = app.output().match(/Reset link[^:]*: (\S+)/)[1];
+  assert.ok(link.startsWith('https://shop.example.com/src/index.html#reset='), `link uses the forged Host: ${link}`);
+  const token = link.split('#reset=')[1];
+  assert.equal(readStore(dataDir).includes(token), false, 'raw reset token stored');
+
+  const reset = (body) => post(app.base, '/api/auth/reset', body);
+  assert.equal((await reset({ token, newPassword: 'password1' })).status, 400, 'weak password accepted');
+  assert.equal((await reset({ token: 'made-up', newPassword: 'calm-lake-88' })).status, 400);
+  assert.equal((await reset({ token, newPassword: 'calm-lake-88' })).status, 200);
+  assert.equal((await reset({ token, newPassword: 'other-lake-99' })).status, 400, 'link worked twice');
+  assert.equal((await getJson(app.base, '/api/auth', oldSession)).user, null, 'old session survived the reset');
+  assert.equal((await post(app.base, '/api/auth/login', { email: 'abena@example.com', password: 'calm-lake-88' })).status, 200);
+  // Three emails per address per hour, so the form can't be used to flood an inbox.
+  for (let i = 0; i < 3; i += 1) await ask('abena@example.com');
+  const links = app.output().match(/#reset=/g).length;
+  assert.equal(links, 3, `sent ${links} links`);
+  await app.stop();
+});
+
+test('uploaded photos are encrypted on disk when a key is set, and still display', async (t) => {
+  const dataDir = tempDataDir(t);
+  const key = randomBytes(32).toString('base64');
+  fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true });
+  // A photo saved before encryption was turned on.
+  const PNG_1PX_BYTES = Buffer.from(PNG_1PX.split(',')[1], 'base64');
+  const oldName = uploadFile('old');
+  fs.writeFileSync(path.join(dataDir, 'uploads', oldName), PNG_1PX_BYTES);
+  seedStore(dataDir, { visualSearches: [{ id: 'VS1', ownerId: 'g_x', createdAt: new Date().toISOString(), imageUrl: `/uploads/${oldName}`, palette: [], category: '', matches: [] }] });
+
+  const app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: key });
+  const result = await (await post(app.base, '/api/visual-search', { image: PNG_1PX, palette: ['#ffffff'], category: '' })).json();
+  const newName = result.imageUrl.split('/').pop();
+  await waitFor(() => !fs.readFileSync(path.join(dataDir, 'uploads', oldName)).subarray(1, 4).equals(Buffer.from('PNG')), 'the old photo to be encrypted');
+  for (const name of [oldName, newName]) {
+    const onDisk = fs.readFileSync(path.join(dataDir, 'uploads', name));
+    assert.equal(onDisk.includes(PNG_1PX_BYTES), false, `${name} is readable on disk`);
+    const served = Buffer.from(await (await fetch(`${app.base}/uploads/${name}`)).arrayBuffer());
+    assert.deepEqual(served, PNG_1PX_BYTES, `${name} does not display`);
+  }
+  // Renaming an encrypted file on disk is detected: it no longer opens.
+  fs.renameSync(path.join(dataDir, 'uploads', newName), path.join(dataDir, 'uploads', `x${newName}`));
+  fs.copyFileSync(path.join(dataDir, 'uploads', oldName), path.join(dataDir, 'uploads', newName));
+  assert.equal((await fetch(`${app.base}/uploads/${newName}`)).status, 404);
+  await app.stop();
+});
+
+test('strict style policy: no inline styles allowed', async (t) => {
+  const app = await startServer(t, tempDataDir(t));
+  const csp = (await fetch(`${app.base}/src/index.html`)).headers.get('content-security-policy');
+  assert.match(csp, /style-src 'self';/);
+  assert.equal(/unsafe-inline/.test(csp), false);
+  for (const file of ['index.html', 'js/script.js']) {
+    assert.equal(/style=["']/.test(fs.readFileSync(path.join(ROOT, 'src', file), 'utf8')), false, `${file} has an inline style`);
+  }
+  await app.stop();
 });
