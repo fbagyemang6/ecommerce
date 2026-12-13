@@ -1,6 +1,6 @@
 # Tmall Homepage Clone
 
-A visual and functional clone of the Tmall homepage. Plain HTML/CSS/JS on the frontend, a zero-dependency Node.js HTTP server on the backend, with products, accounts, carts, orders, and image-based search stored in JSON files.
+A visual and functional clone of the Tmall homepage. Plain HTML/CSS/JS on the frontend, a zero-dependency Node.js HTTP server on the backend, with products, accounts, carts, orders, and image-based search stored in SQLite (built into Node).
 
 ## Run it
 
@@ -8,7 +8,7 @@ A visual and functional clone of the Tmall homepage. Plain HTML/CSS/JS on the fr
 npm start
 ```
 
-Open **http://localhost:3000**. No `npm install` needed — only Node.js 18+. Set `PORT=4000 npm start` to use another port.
+Open **http://localhost:3000**. No `npm install` needed — only Node.js 22.13+. Set `PORT=4000 npm start` to use another port.
 
 The built-in demo admin account has been removed. To provision an admin account, start the server with `ADMIN_EMAIL` and `ADMIN_PASSWORD` set; the password must be at least 12 characters. For example:
 
@@ -93,24 +93,43 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 
 ## Tests
 
-`npm test` runs the test suite (Node 20 or newer). GitHub Actions runs it on Node 20, 22 and 24 for every pull request and every push to `main`.
+`npm test` runs the test suite (Node 22.13 or newer). GitHub Actions runs it on Node 22 and 24 for every pull request and every push to `main`.
 
 ## Data
 
 - `data/products.json` — seed catalog (brands, origins, colours, stock, descriptions)
-- `data/store.json` — runtime state: users, sessions, carts, orders, visual searches (auto-created, gitignored, owner-only permissions)
+- `data/store.db` — runtime state: users, sessions, carts, orders, reviews, visual searches (SQLite, auto-created, gitignored, owner-only permissions)
 - `data/uploads/` — uploaded search images (gitignored)
 
-Delete `data/store.json` and `data/uploads/` while the server is stopped to reset everything. Set `DATA_DIR=/some/folder` to keep runtime state somewhere else.
+Delete `data/store.db*` and `data/uploads/` while the server is stopped to reset everything. Set `DATA_DIR=/some/folder` to keep runtime state somewhere else.
 
-Changes are saved within 1.5 seconds, in the background, and always on shutdown (Ctrl+C or `SIGTERM`).
+Changes are saved within 1.5 seconds and always on shutdown (Ctrl+C or `SIGTERM`). Each record (a user, an order, a session…) is one row, and a save writes only the rows that changed, in one transaction: after a crash the database holds the last complete save, never half of one.
+
+**Upgrading from `store.json`**: the first start of this version imports `data/store.json` into `data/store.db` and renames the old file to `store.json.imported`. Delete that file once you have checked the shop (if it wasn't encrypted, it holds your data in the clear).
+
+## Project layout
+
+| Path | What it holds |
+|---|---|
+| `server.js` | Settings, data loading and saving, shared helpers, the HTTP server, startup and shutdown |
+| `routes/` | The API, one file per area: `auth`, `catalog`, `cart`, `account`, `admin` |
+| `lib/db.js` | SQLite storage: one row per record, only changed rows written, optional per-row encryption |
+| `lib/http.js` | Security headers, JSON responses, cookies, request bodies, static files with compression and ETags |
+| `lib/security.js` | Passwords, session tokens, encryption, the security log, two-factor codes |
+| `lib/catalog.js` | Product filtering and sorting, colour matching for photo search |
+| `src/` | The storefront (HTML, CSS, JavaScript) |
+
+## Speed
+
+- Static files are compressed once with brotli and gzip (the browser picks), kept in memory until they change on disk, and sent with an `ETag`. Browsers revalidate on each visit and get `304 Not Modified`, with no body, when nothing changed: `script.js` goes from 95 KB to about 20 KB, then to nothing on repeat visits.
+- Large API answers (the catalog) are compressed with brotli or gzip. Sign-in answers are never compressed, because compressing a secret next to text an attacker can choose leaks it through the size (the BREACH attack).
 
 ## Security
 
 - **Only the storefront is served**: `/index.html`, `/src/…` and `/uploads/…`. The data file, server code and anything else return 404.
 - **Passwords** are hashed with scrypt (N=2^14, r=8, p=5, as recommended by OWASP) off the main thread. Hashes from older versions keep working and are upgraded automatically at the next sign-in.
 - **New passwords** need 8+ characters and are refused if they are among the most common passwords, too repetitive, or contain the account's name or email (NIST SP 800-63B). Existing accounts are not affected until they change their password.
-- **Sessions**: the cookie holds a 256-bit random token; `store.json` keeps only its SHA-256, so a copy of the file can't be used to sign in. A session ends 7 days after sign-in or after 3 days without a visit. Changing the password signs out every other device.
+- **Sessions**: the cookie holds a 256-bit random token; the database keeps only its SHA-256, so a copy of the file can't be used to sign in. A session ends 7 days after sign-in or after 3 days without a visit. Changing the password signs out every other device.
 - **Two-factor sign-in** (My Account): codes from an authenticator app (TOTP, RFC 6238, 30-second codes with 30 s of clock drift allowed), plus 10 one-use backup codes stored hashed with scrypt. A code can't be used twice. Wrong codes count toward the sign-in lockout, and each sign-in allows 5 tries before the password is needed again. **Admins must turn it on, and sign in with it, before the dashboard opens** (`ADMIN_2FA=off` turns this off for local experiments).
 - **Forgot password**: the reset link works once, for 15 minutes; only its SHA-256 is stored. The answer is the same whether or not an account exists, and each address gets at most 3 links an hour. Resetting signs out every device and doesn't skip two-factor sign-in. The token travels after `#` in the link, so it never reaches server logs or other sites in the Referer header. Set `PUBLIC_URL` (e.g. `https://shop.example.com`) for the links' address: it is never taken from the request, which an attacker could forge. **No email service is set up**: links are printed in the server console. Connect your provider in `deliverResetLink()` in `server.js` before going live.
 - **Security log**: sign-ins, failed and blocked attempts, password changes and admin changes (order status, stock, products) are recorded with time and IP, never passwords. Each entry carries an HMAC over the one before it, so editing, deleting or reordering entries is detected (`intact: false` in `/api/admin/security-events`). With `STORE_ENCRYPTION_KEY` set, the HMAC key is derived from it (HKDF), so the log can't be re-forged without the key. The newest 2,000 entries are kept.
@@ -118,7 +137,7 @@ Changes are saved within 1.5 seconds, in the background, and always on shutdown 
 - **Sign-in throttling**: 5 free attempts, then waits of 2 s, 4 s, 8 s … up to 15 minutes (per email+IP and per IP).
 - **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. These counters and sign-in locks are saved with the data, so restarting the server does not reset them. Behind one reverse proxy (Nginx, Render…), start with `TRUST_PROXY=1` so the visitor's address and HTTPS are read from `X-Forwarded-For` / `X-Forwarded-Proto`. Without it those headers are ignored, because anyone could fake them.
 - **Uploads** must really be PNG, JPG or WebP images (their first bytes are checked), under 2 MB.
-- **Encryption at rest (optional)**: set `STORE_ENCRYPTION_KEY` to encrypt `store.json` with AES-256-GCM, which also detects tampering. An existing unencrypted file is encrypted on the next save.
+- **Encryption at rest (optional)**: set `STORE_ENCRYPTION_KEY` to encrypt every row of `store.db` with AES-256-GCM (key derived per purpose with HKDF). Each row is bound to its table and key, so editing a row, or swapping two, is detected and the server refuses to start. Existing unencrypted rows are encrypted at the next start. Deleted rows are zeroed on disk (`secure_delete`).
 
 ```bash
 # generate a key once and keep it safe — without it the data can't be read
@@ -126,6 +145,6 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 STORE_ENCRYPTION_KEY='<that key>' npm start
 ```
 
-The server refuses to start (with a clear message) if the file is encrypted and the key is missing or wrong. With a key set, uploaded photos are encrypted too (AES-256-GCM, each file bound to its name), including ones saved before the key was set; they are decrypted only when shown.
+The server refuses to start (with a clear message) if the data is encrypted and the key is missing or wrong. With a key set, uploaded photos are encrypted too (AES-256-GCM, each file bound to its name), including ones saved before the key was set; they are decrypted only when shown.
 
-**Rotating the key**: start once with the new key in `STORE_ENCRYPTION_KEY` and the old one in `STORE_ENCRYPTION_KEY_PREVIOUS`. The file is re-encrypted with the new key at startup; after that, remove the old key.
+**Rotating the key**: start once with the new key in `STORE_ENCRYPTION_KEY` and the old one in `STORE_ENCRYPTION_KEY_PREVIOUS`. Every row is re-encrypted with the new key at startup; after that, remove the old key.

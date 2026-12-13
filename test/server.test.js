@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomBytes, scryptSync } = require('node:crypto');
 const security = require('../lib/security');
+const storage = require('../lib/db');
 
 const ROOT = path.join(__dirname, '..');
 const SERVER = path.join(ROOT, 'server.js');
@@ -74,7 +75,43 @@ function sessionCookie(response) {
   return line ? line.split(';')[0] : null;
 }
 
-const readStore = (dataDir) => fs.readFileSync(path.join(dataDir, 'store.json'), 'utf8');
+const STORE_DB = (dataDir) => path.join(dataDir, 'store.db');
+
+// The saved data, read back through the same storage code the server uses.
+function readStore(dataDir, key) {
+  const db = storage.open(STORE_DB(dataDir), { key: key ? security.parseEncryptionKey(key) : null });
+  try { return db.load(); } finally { db.close(); }
+}
+
+// Changes saved data behind the server's back (e.g. to simulate tampering).
+function editStore(dataDir, change) {
+  const db = storage.open(STORE_DB(dataDir));
+  try {
+    const data = db.load();
+    change(data);
+    db.save(data);
+  } finally { db.close(); }
+}
+
+// Every byte of the database files, to prove a secret is not stored anywhere in them.
+function rawStore(dataDir) {
+  return ['', '-wal'].map((side) => STORE_DB(dataDir) + side)
+    .filter((file) => fs.existsSync(file))
+    .map((file) => fs.readFileSync(file).toString('latin1'))
+    .join('');
+}
+
+// The encrypted rows' key fingerprints (empty set when the data is stored in the clear).
+function rowKeyIds(dataDir) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(STORE_DB(dataDir), { readOnly: true });
+  try {
+    return new Set(db.prepare('SELECT data FROM records').all().map(({ data }) => {
+      const buffer = Buffer.from(data);
+      return security.isEncryptedFile(buffer) ? buffer.subarray(6, 14).toString('hex') : 'plain';
+    }));
+  } finally { db.close(); }
+}
 
 function seedStore(dataDir, overrides) {
   const store = {
@@ -89,7 +126,7 @@ test('serves only the storefront: the data file and server code are never downlo
   const dataDir = tempDataDir(t);
   const app = await startServer(t, dataDir);
   const blocked = [
-    '/data/store.json', '/DATA/store.json', '/Data/store.json', '/server.js', '/SERVER.JS',
+    '/data/store.json', '/DATA/store.json', '/Data/store.json', '/data/store.db', '/data/store.db-wal', '/server.js', '/SERVER.JS',
     '/lib/security.js', '/package.json', '/.git/config', '/test/server.test.js',
     '/src/..%2f..%2fdata/store.json', '/uploads/..%2fstore.json', '/SRC/index.html',
   ];
@@ -116,8 +153,8 @@ test('stores only hashes of session tokens, and saves on shutdown without waitin
 
   // Stop immediately: the new account must already be on disk (no 1.5 s save window lost)
   assert.equal(await app.stop('SIGTERM'), 0);
-  const text = readStore(dataDir);
-  const store = JSON.parse(text);
+  const text = rawStore(dataDir);
+  const store = readStore(dataDir);
   const token = cookie.slice('tmall_session='.length);
   assert.ok(store.users.some((u) => u.email === 'ama@example.com'));
   assert.equal(text.includes(token), false, 'raw session token found in the data file');
@@ -133,7 +170,7 @@ test('saves on Ctrl+C too, and logging out removes the session', async (t) => {
   const me = await (await fetch(`${app.base}/api/auth`, { headers: { Cookie: cookie } })).json();
   assert.equal(me.user, null);
   assert.equal(await app.stop('SIGINT'), 0);
-  const store = JSON.parse(readStore(dataDir));
+  const store = readStore(dataDir);
   assert.ok(store.users.some((u) => u.email === 'kofi@example.com'));
   assert.equal(Object.keys(store.sessions).length, 0);
 });
@@ -156,12 +193,15 @@ test('upgrades data from the previous version: old sessions keep working, old ha
   await new Promise((done) => setTimeout(done, 1000)); // background rehash
   await app.stop();
 
-  const text = readStore(dataDir);
-  const store = JSON.parse(text);
+  const text = rawStore(dataDir);
+  const store = readStore(dataDir);
   assert.match(store.users[0].passwordHash, /^\$scrypt\$ln=14,r=8,p=5\$/, 'legacy hash was not upgraded');
   assert.equal(text.includes(oldToken), false, 'raw legacy token still in the data file');
   assert.equal(store.sessionKeyFormat, 'sha256');
   assert.equal(store.orders.length, 250, 'orders were deleted');
+  // The old store.json was imported into store.db once, and set aside rather than deleted.
+  assert.equal(fs.existsSync(path.join(dataDir, 'store.json')), false);
+  assert.ok(fs.existsSync(path.join(dataDir, 'store.json.imported')));
 });
 
 test('wrong passwords and unknown emails are refused the same way', async (t) => {
@@ -184,14 +224,14 @@ test('encrypts the data file at rest when STORE_ENCRYPTION_KEY is set', async (t
   let app = await startServer(t, dataDir);
   await post(app.base, '/api/auth/register', { name: 'Abena', email: 'abena@example.com', password: 'secret12' });
   await app.stop();
-  assert.ok(readStore(dataDir).includes('abena@example.com'));
+  assert.ok(rawStore(dataDir).includes('abena@example.com'));
 
   app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: key });
   await app.stop();
-  const text = readStore(dataDir);
-  assert.equal(text.includes('abena@example.com'), false, 'email readable in the encrypted file');
-  assert.equal(JSON.parse(text).format, 'tmall-store/aes-256-gcm/v1');
-  assert.equal((fs.statSync(path.join(dataDir, 'store.json')).mode & 0o777).toString(8), '600');
+  assert.equal(rawStore(dataDir).includes('abena@example.com'), false, 'email readable in the encrypted file');
+  const recordKey = storage.recordKey(security.parseEncryptionKey(key));
+  assert.deepEqual([...rowKeyIds(dataDir)], [security.keyId(recordKey)], 'some rows are not encrypted');
+  assert.equal((fs.statSync(STORE_DB(dataDir)).mode & 0o777).toString(8), '600');
 
   app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: key });
   assert.equal((await post(app.base, '/api/auth/login', { email: 'abena@example.com', password: 'secret12' })).status, 200);
@@ -310,7 +350,7 @@ test('photo searches: 20 per network per 10 minutes, real images only, oldest ph
   assert.ok(mine.every(exists), 'a new photo is missing');
 
   await app.stop();
-  const store = JSON.parse(readStore(dataDir));
+  const store = readStore(dataDir);
   assert.equal(store.visualSearches.length, 500);
   assert.deepEqual(store.visualSearches.slice(0, 19).map((s) => s.imageUrl), [...mine].reverse());
 });
@@ -354,7 +394,7 @@ test('one review per customer per product: writing again updates it', async (t) 
   assert.equal((await getJson(app.base, '/api/products/8')).reviewCount, 1);
   assert.equal((await post(app.base, '/api/products/9999/reviews', { rating: 5, body: 'No such product' }, cookie)).status, 404);
   await app.stop();
-  assert.equal(JSON.parse(readStore(dataDir)).reviews.length, 1);
+  assert.equal(readStore(dataDir).reviews.length, 1);
 });
 
 test("merges duplicate reviews saved by older versions, keeping each customer's newest", async (t) => {
@@ -510,7 +550,7 @@ test('admin order status: one route answers PATCH (and PUT for older clients), c
   assert.equal((await setStatus('PUT', 'TM1', 'Shipped', customer)).status, 403);
   assert.equal((await setStatus('PUT', 'TM2', 'Shipped')).status, 401);
   await app.stop();
-  assert.deepEqual(JSON.parse(readStore(dataDir)).orders.map((o) => o.status), ['Shipped', 'Delivered', 'Cancelled']);
+  assert.deepEqual(readStore(dataDir).orders.map((o) => o.status), ['Shipped', 'Delivered', 'Cancelled']);
 });
 
 test('a cart holds at most 50 different products', async (t) => {
@@ -542,8 +582,8 @@ test('key rotation: a store saved with the old key is re-encrypted with the new 
 
   app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: newKey, STORE_ENCRYPTION_KEY_PREVIOUS: oldKey });
   await app.stop();
-  const envelope = JSON.parse(readStore(dataDir));
-  assert.equal(envelope.keyId, security.keyId(security.parseEncryptionKey(newKey)), 'store still uses the old key');
+  const newRecordKey = storage.recordKey(security.parseEncryptionKey(newKey));
+  assert.deepEqual([...rowKeyIds(dataDir)], [security.keyId(newRecordKey)], 'some rows still use the old key');
 
   // The old key can now be dropped; it no longer opens the file.
   app = await startServer(t, dataDir, { STORE_ENCRYPTION_KEY: newKey });
@@ -600,7 +640,7 @@ test('sessions end after 3 days without a visit, even within the 7-day limit', a
   assert.equal((await getJson(app.base, '/api/auth', `tmall_session=${idle}`)).user, null, 'idle session still valid');
   assert.equal((await getJson(app.base, '/api/auth', `tmall_session=${active}`)).user?.name, 'Kwame');
   await app.stop();
-  const session = JSON.parse(readStore(dataDir)).sessions[security.hashSessionToken(active)];
+  const session = readStore(dataDir).sessions[security.hashSessionToken(active)];
   assert.ok(Date.now() - new Date(session.lastSeenAt).getTime() < 60_000, 'visit was not recorded');
 });
 
@@ -623,9 +663,9 @@ test('security log: sign-ins, failures and admin actions are recorded, and tampe
   await app.stop();
 
   // Quietly rewrite history in the data file: the chain no longer verifies.
-  const store = JSON.parse(readStore(dataDir));
-  store.securityEvents.find((e) => e.type === 'sign_in_failed').email = 'someone-else@example.com';
-  fs.writeFileSync(path.join(dataDir, 'store.json'), JSON.stringify(store));
+  editStore(dataDir, (store) => {
+    store.securityEvents.find((e) => e.type === 'sign_in_failed').email = 'someone-else@example.com';
+  });
   app = await startServer(t, dataDir, adminEnv);
   const step1 = await (await post(app.base, '/api/auth/login', { email: 'admin@example.com', password: 'long-admin-secret' })).json();
   const relogin = sessionCookie(await post(app.base, '/api/auth/2fa/verify', { challenge: step1.challenge, code: totpNow(secret, 1) }));
@@ -711,7 +751,7 @@ test('saved locks and limits that have run out are dropped at startup; live ones
   });
   const app = await startServer(t, dataDir);
   await app.stop();
-  const saved = JSON.parse(readStore(dataDir)).rateLimits;
+  const saved = readStore(dataDir).rateLimits;
   assert.deepEqual(saved.actions.map(([key]) => key), ['signup:live']);
   assert.deepEqual(saved.login.map(([key]) => key), ['ip:locked']);
   assert.equal(saved.login[0][1].attempts, 9);
@@ -758,7 +798,7 @@ test('two-factor sign-in: password then code; codes cannot be reused; backup cod
   assert.notEqual(afterGuesses.status, 200, 'a code was accepted after 5 wrong guesses');
   assert.ok([401, 429].includes(afterGuesses.status));
   await app.stop();
-  const saved = JSON.stringify(JSON.parse(readStore(dataDir)).users[0].twoFactor.backupCodes);
+  const saved = JSON.stringify(readStore(dataDir).users[0].twoFactor.backupCodes);
   assert.equal(backupCodes.some((code) => saved.includes(code) || saved.includes(code.replace('-', ''))), false, 'backup codes stored in the clear');
 });
 
@@ -800,7 +840,7 @@ test('forgot password: same answer for any email; the link works once, for one a
   const link = app.output().match(/Reset link[^:]*: (\S+)/)[1];
   assert.ok(link.startsWith('https://shop.example.com/src/index.html#reset='), `link uses the forged Host: ${link}`);
   const token = link.split('#reset=')[1];
-  assert.equal(readStore(dataDir).includes(token), false, 'raw reset token stored');
+  assert.equal(rawStore(dataDir).includes(token), false, 'raw reset token stored');
 
   const reset = (body) => post(app.base, '/api/auth/reset', body);
   assert.equal((await reset({ token, newPassword: 'password1' })).status, 400, 'weak password accepted');
@@ -851,5 +891,72 @@ test('strict style policy: no inline styles allowed', async (t) => {
   for (const file of ['index.html', 'js/script.js']) {
     assert.equal(/style=["']/.test(fs.readFileSync(path.join(ROOT, 'src', file), 'utf8')), false, `${file} has an inline style`);
   }
+  await app.stop();
+});
+
+// A raw GET (fetch would quietly decompress), returning status, headers and the bytes sent.
+function rawRequest(base, route, headers = {}, method = 'GET') {
+  const http = require('node:http');
+  return new Promise((resolve, reject) => {
+    http.request(`${base}${route}`, { method, headers }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks) }));
+    }).on('error', reject).end();
+  });
+}
+
+test('static files: compressed once, revalidated with ETags, and a 304 sends no body', async (t) => {
+  const zlib = require('node:zlib');
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const file = fs.readFileSync(path.join(ROOT, 'src', 'js', 'script.js'));
+
+  const br = await rawRequest(app.base, '/src/js/script.js', { 'Accept-Encoding': 'gzip, br' });
+  assert.equal(br.headers['content-encoding'], 'br');
+  assert.match(br.headers.vary, /Accept-Encoding/);
+  assert.equal(br.headers['cache-control'], 'no-cache');
+  assert.ok(zlib.brotliDecompressSync(br.body).equals(file), 'brotli body is not the file');
+  assert.ok(br.body.length < file.length / 3, `only ${br.body.length} of ${file.length} bytes saved`);
+
+  const gz = await rawRequest(app.base, '/src/js/script.js', { 'Accept-Encoding': 'gzip' });
+  assert.equal(gz.headers['content-encoding'], 'gzip');
+  assert.ok(zlib.gunzipSync(gz.body).equals(file));
+  assert.notEqual(gz.headers.etag, br.headers.etag, 'each encoding needs its own ETag');
+
+  const plain = await rawRequest(app.base, '/src/js/script.js', { 'Accept-Encoding': 'br;q=0, identity' });
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.ok(plain.body.equals(file));
+
+  const again = await rawRequest(app.base, '/src/js/script.js', { 'Accept-Encoding': 'br', 'If-None-Match': br.headers.etag });
+  assert.equal(again.status, 304);
+  assert.equal(again.body.length, 0);
+  assert.equal(again.headers.etag, br.headers.etag);
+  const stale = await rawRequest(app.base, '/src/js/script.js', { 'Accept-Encoding': 'br', 'If-None-Match': '"something-else"' });
+  assert.equal(stale.status, 200);
+
+  const head = await rawRequest(app.base, '/src/index.html', { 'Accept-Encoding': 'br' }, 'HEAD');
+  assert.equal(head.status, 200);
+  assert.equal(head.body.length, 0);
+  assert.ok(Number(head.headers['content-length']) > 0);
+  await app.stop();
+});
+
+test('API: large catalog answers are compressed; sign-in answers never are', async (t) => {
+  const zlib = require('node:zlib');
+  const dataDir = tempDataDir(t);
+  const app = await startServer(t, dataDir);
+  const products = await rawRequest(app.base, '/api/products', { 'Accept-Encoding': 'br' });
+  assert.equal(products.headers['content-encoding'], 'br');
+  assert.equal(products.headers['cache-control'], 'no-store');
+  assert.ok(JSON.parse(zlib.brotliDecompressSync(products.body)).products.length > 0);
+
+  const cookie = await signUp(app.base, 'Akos', 'akos@example.com');
+  const setup = await fetch(`${app.base}/api/auth/2fa/setup`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept-Encoding': 'br, gzip', Cookie: cookie }, body: '{}',
+  });
+  assert.equal(setup.headers.get('content-encoding'), null, 'a two-factor secret was compressed');
+  const auth = await rawRequest(app.base, '/api/auth', { 'Accept-Encoding': 'br', Cookie: cookie });
+  assert.equal(auth.headers['content-encoding'], undefined);
   await app.stop();
 });

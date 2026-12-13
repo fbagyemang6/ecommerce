@@ -1,6 +1,7 @@
 node_modules/
+data/store.db
+data/store.db-*
 data/store.json
-data/store.json.tmp
-data/store.json.tmp-sync
+data/store.json.*
 data/uploads/
 .DS_Store
