@@ -28,6 +28,18 @@ const SESSION_TOUCH_MS = 10 * 60 * 1000; // record activity at most every 10 min
 // which anyone could fake if the server were reachable directly.
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const MAX_SECURITY_EVENTS = 2000;
+// Admins must turn on two-factor sign-in, and use it, before the dashboard opens.
+// ADMIN_2FA=off switches this off (local experiments only).
+const ADMIN_2FA_REQUIRED = process.env.ADMIN_2FA !== 'off';
+const TWO_FACTOR_SETUP_MS = 10 * 60 * 1000; // a started set-up must be finished within 10 minutes
+const TWO_FACTOR_CHALLENGE_MS = 5 * 60 * 1000; // after the password, 5 minutes to enter the code
+const TWO_FACTOR_MAX_TRIES = 5; // wrong codes per challenge before the password is needed again
+const RESET_TOKEN_MS = 15 * 60 * 1000; // password reset links work for 15 minutes, once
+const RESET_LIMIT = { max: 5, windowMs: 60 * 60 * 1000 }; // reset requests per network per hour
+const RESET_EMAIL_LIMIT = { max: 3, windowMs: 60 * 60 * 1000 }; // reset emails per address per hour
+// Address used in emailed links. Never taken from the request's Host header, which the
+// sender controls: a forged Host would make the emailed link point at the attacker's site.
+const PUBLIC_URL = String(process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 const MAX_ADDRESSES = 10;
 const ADDRESS_FIELD_MAX = 120;
 const MAX_PASSWORD_LEN = 256; // security: avoid scrypt DoS via long passwords
@@ -102,6 +114,7 @@ let STORE_KEY = null;
 // at startup, after which STORE_ENCRYPTION_KEY_PREVIOUS can be removed.
 let STORE_PREVIOUS_KEY = null;
 let AUDIT_KEY = null;
+let UPLOAD_KEYS = []; // current first, then the previous one during a rotation
 
 // Reads store.json, decrypting it when it was saved encrypted. A plaintext file is accepted
 // even when a key is set: it is encrypted at the next save, which migrates it in place.
@@ -169,6 +182,7 @@ function loadStore() {
   STORE_PREVIOUS_KEY = security.parseEncryptionKey(process.env.STORE_ENCRYPTION_KEY_PREVIOUS);
   if (STORE_PREVIOUS_KEY && !STORE_KEY) throw new Error('STORE_ENCRYPTION_KEY_PREVIOUS needs STORE_ENCRYPTION_KEY (the new key) as well');
   AUDIT_KEY = security.auditKey(STORE_KEY);
+  UPLOAD_KEYS = [security.uploadKey(STORE_KEY), security.uploadKey(STORE_PREVIOUS_KEY)].filter(Boolean);
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
   if (fs.existsSync(STORE_FILE)) {
     const saved = readStoreFile();
@@ -190,6 +204,7 @@ function loadStore() {
     saved.redemptions = saved.redemptions || {};
     saved.users = saved.users || [];
     saved.securityEvents = saved.securityEvents || [];
+    saved.passwordResets = saved.passwordResets || {};
     migrateCommerceData(saved);
     migrateSessionKeys(saved);
     configureAdmin(saved);
@@ -210,6 +225,7 @@ function loadStore() {
     points: {},
     redemptions: {},
     securityEvents: [],
+    passwordResets: {},
     sessionKeyFormat: 'sha256',
   };
   migrateCommerceData(fresh); // adds coupon rules and the empty couponUses map
@@ -432,6 +448,30 @@ async function removeOrphanUploads() {
   if (orphans.length) console.log(`Removing ${orphans.length} unused upload file(s)`);
 }
 
+// At startup, with a key set: encrypt photos saved before encryption was turned on, and
+// re-encrypt those still under the previous key after a rotation. Runs in the background.
+async function encryptExistingUploads() {
+  if (!UPLOAD_KEYS.length) return;
+  const files = (await fs.promises.readdir(UPLOAD_DIR)).filter((name) => UPLOAD_NAME.test(name));
+  let changed = 0;
+  for (const name of files) {
+    const file = path.join(UPLOAD_DIR, name);
+    const buffer = await fs.promises.readFile(file);
+    let plain = buffer;
+    if (security.isEncryptedFile(buffer)) {
+      let opened;
+      try { opened = security.decryptFile(buffer, UPLOAD_KEYS, name); } catch { continue; } // unreadable: leave it
+      if (opened.key === UPLOAD_KEYS[0]) continue; // already under the current key
+      plain = opened.plain;
+    }
+    const tmp = `${file}.tmp`;
+    await fs.promises.writeFile(tmp, security.encryptFile(plain, UPLOAD_KEYS[0], name), { mode: 0o600 });
+    await fs.promises.rename(tmp, file);
+    changed += 1;
+  }
+  if (changed) console.log(`Encrypted ${changed} uploaded photo(s) with the current key`);
+}
+
 /* Security: resource caps + TTL sweepers (S6) */
 
 function enforceResourceCaps() {
@@ -476,6 +516,14 @@ setInterval(() => {
   for (const [key, entry] of loginThrottle) {
     if (entry.lockedUntil <= now && now - entry.lastAttempt > LOGIN_THROTTLE_FORGET_MS) loginThrottle.delete(key);
   }
+  for (const [key, challenge] of twoFactorChallenges) {
+    if (challenge.expiresAt < now) twoFactorChallenges.delete(key);
+  }
+  let resetsExpired = false;
+  for (const [hash, reset] of Object.entries(store.passwordResets)) {
+    if (reset.expiresAt < now) { delete store.passwordResets[hash]; resetsExpired = true; }
+  }
+  if (resetsExpired) saveStore();
 }, 60_000);
 
 /* ---------- http + auth helpers ---------- */
@@ -517,7 +565,7 @@ function securityHeaders(res) {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   // No 'strict-dynamic' here: without a nonce it makes browsers ignore 'self' and block js/script.js.
-  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests");
   const origin = res.getHeader('Access-Control-Allow-Origin');
   if (origin !== '*' && typeof origin === 'string') res.setHeader('Vary', 'Origin');
 }
@@ -580,8 +628,18 @@ function addressesFor(ownerId) {
   return store.addresses[ownerId];
 }
 
-function requireAdmin(ctx) {
-  return ctx.user?.role === 'admin';
+// Returns null when the dashboard may be used, otherwise [status, body] for the refusal.
+// Admins must have two-factor sign-in turned on AND have used it to start this session.
+function adminDenied(ctx) {
+  if (!ctx.user) return [401, { error: 'Admin access required' }];
+  if (ctx.user.role !== 'admin') return [403, { error: 'Admin access required' }];
+  if (ADMIN_2FA_REQUIRED && !ctx.session?.mfa) {
+    const error = ctx.user.twoFactor
+      ? 'Sign out and sign in again with your authenticator code to use the admin dashboard'
+      : 'Turn on two-factor sign-in in My Account to use the admin dashboard';
+    return [403, { error, code: 'two_factor_required' }];
+  }
+  return null;
 }
 
 function mergeGuestInto(user, ctx) {
@@ -610,12 +668,12 @@ function mergeGuestInto(user, ctx) {
 }
 
 // Issues a session: the browser gets the random token, the store keeps only its hash.
-function startSession(res, req, user) {
+function startSession(res, req, user, { mfa = false } = {}) {
   // Session rotation on sign-in (S6): drop this user's older sessions
   Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
   const token = security.newSessionToken();
   const now = new Date().toISOString();
-  store.sessions[security.hashSessionToken(token)] = { userId: user.id, createdAt: now, lastSeenAt: now };
+  store.sessions[security.hashSessionToken(token)] = { userId: user.id, createdAt: now, lastSeenAt: now, mfa };
   addCookie(res, `tmall_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureFlag(req)}; Max-Age=${SESSION_AGE}`);
 }
 
@@ -631,6 +689,46 @@ function logSecurityEvent(req, type, details = {}) {
     store.securityEvents.splice(0, store.securityEvents.length - MAX_SECURITY_EVENTS);
   }
   saveStore();
+}
+
+/* ---------- two-factor sign-in and password reset helpers ---------- */
+
+// hash(challenge token) -> { userId, expiresAt, tries }. In memory: a restart just means
+// entering the password again.
+const twoFactorChallenges = new Map();
+
+// True when `code` is the current authenticator code or an unused backup code. A matched
+// authenticator step is remembered so the same code can't be replayed; a backup code is used up.
+async function checkSecondFactor(user, code) {
+  const twoFactor = user.twoFactor;
+  const step = security.verifyTotp(twoFactor.secret, code, { lastCounter: twoFactor.lastCounter ?? -1 });
+  if (step !== null) {
+    twoFactor.lastCounter = step;
+    saveStore();
+    return 'authenticator';
+  }
+  const typed = security.normalizeBackupCode(code);
+  if (typed.length !== 10) return null;
+  for (let i = 0; i < twoFactor.backupCodes.length; i += 1) {
+    if (await security.verifyPassword(typed, twoFactor.backupCodes[i])) {
+      twoFactor.backupCodes.splice(i, 1);
+      saveStore();
+      return 'backup_code';
+    }
+  }
+  return null;
+}
+
+let listeningPort = PORT;
+function publicBaseUrl() {
+  return PUBLIC_URL || `http://localhost:${listeningPort}`;
+}
+
+// No email service is configured in this project, so the link is written to the server's
+// console (where the shop owner can pass it on). Swap this function's body for your email
+// provider's API before going live; it is the only place that sends anything.
+function deliverResetLink(user, link) {
+  console.log(`[password reset] To: ${user.email}\n  Reset link (valid 15 minutes, works once): ${link}`);
 }
 
 /* ---------- login throttling ---------- */
@@ -923,8 +1021,164 @@ async function handleApi(req, res, url) {
 
   /* ---- authentication ---- */
 
-  if (resource === 'auth' && method === 'GET') {
+  if (resource === 'auth' && !rawId && method === 'GET') {
     return json(res, 200, { user: publicUser(ctx.user) });
+  }
+
+  /* ---- two-factor sign-in ---- */
+
+  if (resource === 'auth' && rawId === '2fa' && !sub && method === 'GET') {
+    if (!ctx.user) return json(res, 401, { error: 'Sign in first' });
+    const twoFactor = ctx.user.twoFactor;
+    return json(res, 200, {
+      enabled: Boolean(twoFactor),
+      backupCodesLeft: twoFactor ? twoFactor.backupCodes.length : 0,
+      requiredForAdmin: ctx.user.role === 'admin' && ADMIN_2FA_REQUIRED,
+      thisSessionVerified: Boolean(ctx.session?.mfa),
+    });
+  }
+
+  // Step 1 of turning it on: a new secret for the authenticator app (not active until confirmed).
+  if (resource === 'auth' && rawId === '2fa' && sub === 'setup' && method === 'POST') {
+    if (!ctx.user) return json(res, 401, { error: 'Sign in first' });
+    if (ctx.user.twoFactor) return json(res, 409, { error: 'Two-factor sign-in is already on' });
+    const secret = security.newTotpSecret();
+    ctx.user.twoFactorPending = { secret, createdAt: Date.now() };
+    saveStore();
+    return json(res, 200, { secret, otpauthUri: security.otpauthUri(secret, ctx.user.email, 'Tmall Demo') });
+  }
+
+  // Step 2: a code from the app proves it was set up correctly. Returns the backup codes, once.
+  if (resource === 'auth' && rawId === '2fa' && sub === 'enable' && method === 'POST') {
+    if (!ctx.user) return json(res, 401, { error: 'Sign in first' });
+    const user = ctx.user;
+    const pending = user.twoFactorPending;
+    if (!pending || Date.now() - pending.createdAt > TWO_FACTOR_SETUP_MS) {
+      return json(res, 400, { error: 'Start the set-up again: it expired after 10 minutes' });
+    }
+    const { code } = await readBody(req);
+    const step = security.verifyTotp(pending.secret, code);
+    if (step === null) return json(res, 400, { error: 'That code is not right. Check the time on your phone and try the newest code.' });
+    const backupCodes = security.newBackupCodes();
+    const hashes = await Promise.all(backupCodes.map((c) => security.hashPassword(security.normalizeBackupCode(c))));
+    user.twoFactor = { secret: pending.secret, enabledAt: new Date().toISOString(), lastCounter: step, backupCodes: hashes };
+    delete user.twoFactorPending;
+    if (ctx.session) ctx.session.mfa = true; // just proved they hold the authenticator
+    logSecurityEvent(req, 'two_factor_enabled', { userId: user.id });
+    return json(res, 200, { enabled: true, backupCodes });
+  }
+
+  // Turning it off needs the password and a current code (or a backup code).
+  if (resource === 'auth' && rawId === '2fa' && sub === 'disable' && method === 'POST') {
+    if (!ctx.user) return json(res, 401, { error: 'Sign in first' });
+    const user = ctx.user;
+    if (!user.twoFactor) return json(res, 400, { error: 'Two-factor sign-in is not on' });
+    const { password, code } = await readBody(req);
+    const throttleKeys = loginThrottleKeys(user.email, clientIp(req));
+    const waitMs = loginLockRemaining(throttleKeys);
+    if (waitMs > 0) {
+      const seconds = Math.ceil(waitMs / 1000);
+      return json(res, 429, { error: `Too many attempts. Try again in ${seconds}s.`, retryAfter: seconds }, { 'Retry-After': String(seconds) });
+    }
+    recordLoginAttempt(throttleKeys);
+    const passwordOk = String(password || '').length <= MAX_PASSWORD_LEN && await security.verifyPassword(String(password || ''), user.passwordHash);
+    if (!passwordOk || !(await checkSecondFactor(user, code))) {
+      logSecurityEvent(req, 'two_factor_disable_failed', { userId: user.id });
+      return json(res, 401, { error: 'Password or code is not right' });
+    }
+    clearLoginAttempts(throttleKeys);
+    delete user.twoFactor;
+    if (ctx.session) ctx.session.mfa = false;
+    logSecurityEvent(req, 'two_factor_disabled', { userId: user.id });
+    return json(res, 200, { enabled: false });
+  }
+
+  // Sign-in step 2: the code from the app, or a backup code, for the challenge from step 1.
+  if (resource === 'auth' && rawId === '2fa' && sub === 'verify' && method === 'POST') {
+    const { challenge, code } = await readBody(req);
+    const key = security.hashSessionToken(String(challenge || ''));
+    const pending = twoFactorChallenges.get(key);
+    if (!pending || pending.expiresAt < Date.now()) {
+      twoFactorChallenges.delete(key);
+      return json(res, 401, { error: 'Your sign-in timed out. Enter your email and password again.', code: 'challenge_expired' });
+    }
+    const user = usersById.get(pending.userId);
+    if (!user?.twoFactor) {
+      twoFactorChallenges.delete(key);
+      return json(res, 401, { error: 'Enter your email and password again.', code: 'challenge_expired' });
+    }
+    const throttleKeys = loginThrottleKeys(user.email, clientIp(req));
+    const waitMs = loginLockRemaining(throttleKeys);
+    if (waitMs > 0) {
+      const seconds = Math.ceil(waitMs / 1000);
+      return json(res, 429, { error: `Too many attempts. Try again in ${seconds}s.`, retryAfter: seconds }, { 'Retry-After': String(seconds) });
+    }
+    recordLoginAttempt(throttleKeys);
+    pending.tries += 1;
+    const method2 = await checkSecondFactor(user, code);
+    if (!method2) {
+      if (pending.tries >= TWO_FACTOR_MAX_TRIES) twoFactorChallenges.delete(key);
+      logSecurityEvent(req, 'two_factor_failed', { userId: user.id });
+      return json(res, 401, {
+        error: pending.tries >= TWO_FACTOR_MAX_TRIES ? 'Too many wrong codes. Enter your email and password again.' : 'That code is not right',
+        code: pending.tries >= TWO_FACTOR_MAX_TRIES ? 'challenge_expired' : undefined,
+      });
+    }
+    twoFactorChallenges.delete(key);
+    clearLoginAttempts(throttleKeys);
+    startSession(res, req, user, { mfa: true });
+    mergeGuestInto(user, ctx);
+    logSecurityEvent(req, 'sign_in', { userId: user.id, email: user.email, secondFactor: method2 });
+    return json(res, 200, {
+      user: publicUser(user),
+      cart: getCart(`u_${user.id}`).length,
+      backupCodesLeft: user.twoFactor.backupCodes.length,
+    });
+  }
+
+  /* ---- forgot password ---- */
+
+  // Always the same answer, whether or not the email has an account, so this can't be used
+  // to find out who shops here. The link goes to the account's email (see deliverResetLink).
+  if (resource === 'auth' && rawId === 'forgot' && method === 'POST') {
+    const { email } = await readBody(req);
+    const cleanEmail = String(email || '').trim().toLowerCase().slice(0, 254);
+    const wait = takeActionSlot(`reset:${clientIp(req)}`, RESET_LIMIT);
+    if (wait) return tooMany(res, wait, 'password reset requests from your network');
+    const answer = { ok: true, message: 'If an account uses that email, a reset link is on its way. It works once, for 15 minutes.' };
+    const user = store.users.find((u) => u.email === cleanEmail);
+    if (!user || takeActionSlot(`reset-email:${cleanEmail}`, RESET_EMAIL_LIMIT)) return json(res, 200, answer);
+    // One live link per account: a new request cancels the older ones.
+    Object.entries(store.passwordResets).forEach(([hash, reset]) => { if (reset.userId === user.id) delete store.passwordResets[hash]; });
+    const token = security.newSessionToken();
+    store.passwordResets[security.hashSessionToken(token)] = { userId: user.id, expiresAt: Date.now() + RESET_TOKEN_MS };
+    logSecurityEvent(req, 'password_reset_requested', { userId: user.id });
+    deliverResetLink(user, `${publicBaseUrl()}/src/index.html#reset=${token}`);
+    return json(res, 200, answer);
+  }
+
+  if (resource === 'auth' && rawId === 'reset' && method === 'POST') {
+    const { token, newPassword } = await readBody(req);
+    const hash = security.hashSessionToken(String(token || ''));
+    const reset = store.passwordResets[hash];
+    if (!reset || reset.expiresAt < Date.now()) {
+      if (reset) { delete store.passwordResets[hash]; saveStore(); }
+      return json(res, 400, { error: 'This reset link is invalid or has expired. Ask for a new one.' });
+    }
+    const user = usersById.get(reset.userId);
+    if (!user) return json(res, 400, { error: 'This reset link is invalid or has expired. Ask for a new one.' });
+    const next = String(newPassword || '');
+    if (next.length > MAX_PASSWORD_LEN) return json(res, 400, { error: `Password must be at most ${MAX_PASSWORD_LEN} characters` });
+    const weak = security.passwordProblem(next, { email: user.email, name: user.name });
+    if (weak) return json(res, 400, { error: weak });
+    delete store.passwordResets[hash]; // used up before the await, so it can't be used twice
+    user.passwordHash = await security.hashPassword(next);
+    user.passwordChangedAt = new Date().toISOString();
+    // Sign out everywhere. No automatic sign-in: with two-factor on, the code is still needed.
+    Object.keys(store.sessions).forEach((key) => { if (store.sessions[key]?.userId === user.id) delete store.sessions[key]; });
+    clearLoginAttempts(loginThrottleKeys(user.email, clientIp(req)));
+    logSecurityEvent(req, 'password_reset', { userId: user.id });
+    return json(res, 200, { ok: true });
   }
 
   if (resource === 'auth' && rawId === 'register' && method === 'POST') {
@@ -984,14 +1238,23 @@ async function handleApi(req, res, url) {
       logSecurityEvent(req, 'sign_in_failed', { email: cleanEmail.slice(0, 120), knownAccount: Boolean(user) });
       return json(res, 401, { error: 'Incorrect email or password' });
     }
-    clearLoginAttempts(throttleKeys);
-
     // Upgrade hashes made with an older format or cost, in the background (sign-in isn't delayed).
     if (security.needsRehash(user.passwordHash)) {
       security.hashPassword(cleanPassword)
         .then((upgraded) => { user.passwordHash = upgraded; saveStore(); })
         .catch((error) => console.error('Password rehash failed:', error));
     }
+
+    // Two-factor sign-in: the password was right, but no session until the code is too.
+    // The attempt counters are NOT cleared yet, so guessing codes still runs into the lockout.
+    if (user.twoFactor) {
+      const challenge = security.newSessionToken();
+      twoFactorChallenges.set(security.hashSessionToken(challenge), {
+        userId: user.id, expiresAt: Date.now() + TWO_FACTOR_CHALLENGE_MS, tries: 0,
+      });
+      return json(res, 200, { twoFactorRequired: true, challenge });
+    }
+    clearLoginAttempts(throttleKeys);
 
     startSession(res, req, user);
     mergeGuestInto(user, ctx);
@@ -1108,7 +1371,8 @@ async function handleApi(req, res, url) {
   /* ---- admin order and inventory management ---- */
 
   if (resource === 'admin' && rawId === 'orders' && method === 'GET') {
-    if (!requireAdmin(ctx)) return json(res, ctx.user ? 403 : 401, { error: 'Admin access required' });
+    const denied = adminDenied(ctx);
+    if (denied) return json(res, ...denied);
     const requestedLimit = Number(url.searchParams.get('limit')) || 50;
     const limit = Math.max(1, Math.min(100, requestedLimit));
     const status = url.searchParams.get('status');
@@ -1117,7 +1381,8 @@ async function handleApi(req, res, url) {
   }
 
   if (resource === 'admin' && rawId === 'orders' && sub && (method === 'PATCH' || method === 'PUT')) {
-    if (!requireAdmin(ctx)) return json(res, ctx.user ? 403 : 401, { error: 'Admin access required' });
+    const denied = adminDenied(ctx);
+    if (denied) return json(res, ...denied);
     const body = await readBody(req);
     const status = String(body.status || '');
     if (!ORDER_STATUSES.has(status)) {
@@ -1132,7 +1397,8 @@ async function handleApi(req, res, url) {
   }
 
   if (resource === 'admin' && rawId === 'products' && sub && method === 'PATCH') {
-    if (!requireAdmin(ctx)) return json(res, ctx.user ? 403 : 401, { error: 'Admin access required' });
+    const denied = adminDenied(ctx);
+    if (denied) return json(res, ...denied);
     const productId = Number(sub);
     const product = store.products.find((candidate) => candidate.id === productId);
     if (!product) return json(res, 404, { error: 'Product not found' });
@@ -1238,7 +1504,9 @@ async function handleApi(req, res, url) {
     const filename = `${Date.now().toString(36)}-${randomBytes(6).toString('hex')}.${extension}`;
     uploadsInProgress.add(filename);
     try {
-      await fs.promises.writeFile(path.join(UPLOAD_DIR, filename), buffer); // off the event loop
+      // Encrypted at rest when STORE_ENCRYPTION_KEY is set; written off the event loop.
+      const stored = UPLOAD_KEYS.length ? security.encryptFile(buffer, UPLOAD_KEYS[0], filename) : buffer;
+      await fs.promises.writeFile(path.join(UPLOAD_DIR, filename), stored, { mode: 0o600 });
     } finally {
       uploadsInProgress.delete(filename); // the search is saved below with no await in between
     }
@@ -1534,8 +1802,9 @@ async function handleApi(req, res, url) {
 
   /* ---- admin dashboard ---- */
 
-  if (resource === 'admin' && !requireAdmin(ctx)) {
-    return json(res, 403, { error: 'Admin access required' });
+  if (resource === 'admin') {
+    const denied = adminDenied(ctx);
+    if (denied) return json(res, ...denied);
   }
 
   if (resource === 'admin' && rawId === 'stats' && method === 'GET') {
@@ -1683,6 +1952,11 @@ function serveStatic(req, res, url) {
     return;
   }
 
+  if (base === UPLOAD_DIR) {
+    serveUpload(res, filePath, path.basename(filePath));
+    return;
+  }
+
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found');
@@ -1704,6 +1978,26 @@ function serveStatic(req, res, url) {
     });
     res.on('error', () => stream.destroy());
     stream.pipe(res);
+  });
+}
+
+// Photos are at most 2 MB, so they are read whole and decrypted in memory when encrypted.
+function serveUpload(res, filePath, name) {
+  fs.promises.readFile(filePath).then((buffer) => {
+    let body = buffer;
+    if (security.isEncryptedFile(buffer)) {
+      try { body = security.decryptFile(buffer, UPLOAD_KEYS, name).plain; }
+      catch { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found'); return; }
+    }
+    securityHeaders(res);
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(name).toLowerCase()] || 'application/octet-stream',
+      'Cache-Control': 'private, max-age=3600',
+      'Content-Length': body.length,
+    });
+    res.end(body);
+  }).catch(() => {
+    if (!res.headersSent) res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Not found');
   });
 }
 
@@ -1757,10 +2051,12 @@ server.on('error', (error) => {
 });
 
 server.listen(PORT, () => {
+  listeningPort = server.address().port;
   console.log(`Tmall clone running at http://localhost:${server.address().port}`);
   refreshAllReviewStats(); // Precompute review stats map (P1)
   writeStoreSync(); // persist load-time migrations (hashed session keys, encryption, admin)
   removeOrphanUploads().catch((error) => console.error('Upload cleanup failed:', error));
+  encryptExistingUploads().catch((error) => console.error('Upload encryption failed:', error));
 });
 
 /* ---------- shutdown: never lose the last changes ---------- */

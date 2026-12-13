@@ -88,6 +88,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const error = new Error(data.error || "Something went wrong");
     error.status = response.status; // the server answered: callers shouldn't treat this as offline
+    error.code = data.code;
     throw error;
   }
   return data;
@@ -448,6 +449,18 @@ async function openOrders() {
   renderOrders(localOrders);
 }
 
+/* ---------------- colour swatches ---------------- */
+
+// The security policy forbids inline style attributes in markup, so swatches carry their colour in
+// data-swatch and get it here through element.style, which the policy allows.
+function paintSwatches(root) {
+  root.querySelectorAll?.("[data-swatch]").forEach((el) => { el.style.background = el.dataset.swatch; });
+  if (root.dataset?.swatch) root.style.background = root.dataset.swatch;
+}
+new MutationObserver((changes) => changes.forEach((change) => change.addedNodes.forEach((node) => {
+  if (node.nodeType === 1) paintSwatches(node);
+}))).observe(document.documentElement, { childList: true, subtree: true });
+
 /* ---------------- authentication ---------------- */
 
 function setAuthMode(mode) {
@@ -463,11 +476,109 @@ function setAuthMode(mode) {
   password.placeholder = login ? "Your password" : "At least 8 characters";
   password.autocomplete = login ? "current-password" : "new-password";
   $("#auth-submit").textContent = login ? "Sign In" : "Create Account";
+  $("#auth-forgot").hidden = !login;
   $("#auth-heading").textContent = login ? "Welcome back" : "Join Tmall";
   $("#auth-error").textContent = "";
 }
 
+/* Second steps in the sign-in window: the authenticator code, forgot password, new password. */
+let authStep = null; // { kind: "code" | "forgot" | "reset", challenge?, token? }
+
+const AUTH_STEPS = {
+  code: {
+    heading: "Two-factor sign-in",
+    text: "Enter the 6-digit code from your authenticator app, or one of your backup codes.",
+    label: "Code", type: "text", autocomplete: "one-time-code", submit: "Verify",
+  },
+  forgot: {
+    heading: "Reset your password",
+    text: "Enter your account's email. We'll send a link that works once, for 15 minutes.",
+    label: "Email", type: "email", autocomplete: "email", submit: "Send reset link",
+  },
+  reset: {
+    heading: "Choose a new password",
+    text: "At least 8 characters. You'll be signed out on every device.",
+    label: "New password", type: "password", autocomplete: "new-password", submit: "Save new password",
+  },
+};
+
+function showAuthStep(kind, data = {}) {
+  const step = AUTH_STEPS[kind];
+  authStep = { kind, ...data };
+  $("#auth-form").hidden = true;
+  $("#auth-tabs").hidden = true;
+  $("#auth-step").hidden = false;
+  $("#auth-heading").textContent = step.heading;
+  $("#auth-step-text").textContent = step.text;
+  $("#auth-step-label").textContent = step.label;
+  const input = $("#auth-step-input");
+  input.value = "";
+  input.type = step.type;
+  input.autocomplete = step.autocomplete;
+  input.minLength = kind === "reset" ? 8 : 0;
+  $("#auth-step-submit").textContent = step.submit;
+  $("#auth-step-submit").disabled = false;
+  $("#auth-step-error").textContent = "";
+  input.focus();
+}
+
+function hideAuthStep() {
+  authStep = null;
+  $("#auth-form").hidden = false;
+  $("#auth-tabs").hidden = false;
+  $("#auth-step").hidden = true;
+}
+
+function finishSignIn(data, mode) {
+  currentUser = data.user;
+  hideAuthStep();
+  closeAuth();
+  updateAuthUI();
+  toast(`Welcome${mode === "register" ? " to Tmall" : " back"}, ${currentUser.name}!`);
+  if (data.backupCodesLeft !== undefined && data.backupCodesLeft <= 3) {
+    setTimeout(() => toast(`Only ${data.backupCodesLeft} backup codes left. Make new ones in My Account.`), 2500);
+  }
+  return loadCart();
+}
+
+async function submitAuthStep(event) {
+  event.preventDefault();
+  const value = $("#auth-step-input").value.trim();
+  const error = $("#auth-step-error");
+  error.textContent = "";
+  const button = $("#auth-step-submit");
+  button.disabled = true;
+  try {
+    if (authStep.kind === "code") {
+      const data = await api("/auth/2fa/verify", { method: "POST", body: JSON.stringify({ challenge: authStep.challenge, code: value }) });
+      await finishSignIn(data, "login");
+    } else if (authStep.kind === "forgot") {
+      const data = await api("/auth/forgot", { method: "POST", body: JSON.stringify({ email: value }) });
+      $("#auth-step-text").textContent = data.message;
+      $("#auth-step-input").value = "";
+    } else if (authStep.kind === "reset") {
+      await api("/auth/reset", { method: "POST", body: JSON.stringify({ token: authStep.token, newPassword: $("#auth-step-input").value }) });
+      hideAuthStep();
+      setAuthMode("login");
+      focusFirstAuthField();
+      toast("Password changed. Sign in with your new password.");
+    }
+  } catch (err) {
+    if (err.code === "challenge_expired") {
+      hideAuthStep();
+      setAuthMode("login");
+      $("#auth-error").textContent = err.message;
+      focusFirstAuthField();
+    } else {
+      error.textContent = err.message;
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function openAuth(mode = "login") {
+  hideAuthStep();
   setAuthMode(mode);
   $("#auth-overlay")?.classList.add("open");
   $("#auth-modal")?.classList.add("open");
@@ -542,11 +653,12 @@ async function submitAuth(event) {
       method: "POST",
       body: JSON.stringify(mode === "login" ? { email, password } : { name, email, password }),
     });
-    currentUser = data.user;
-    closeAuth();
-    updateAuthUI();
-    toast(`Welcome${mode === "register" ? " to Tmall" : " back"}, ${currentUser.name}!`);
-    await loadCart();
+    if (data.twoFactorRequired) {
+      $("#auth-password").value = "";
+      showAuthStep("code", { challenge: data.challenge });
+      return;
+    }
+    await finishSignIn(data, mode);
   } catch (err) {
     if (error) error.textContent = err.message;
   }
@@ -682,11 +794,11 @@ async function loadReviews(productId) {
       data.reviews.map((r) => `
         <div class="review-item">
           <strong>${escapeHtml(r.ownerName)}</strong>${r.verified ? `<span class="verified">✓ Verified purchase</span>` : ""}
-          <span class="review-stars" style="float:right">${stars(r.rating)}</span>
+          <span class="review-stars u-right">${stars(r.rating)}</span>
           ${r.title ? `<p><b>${escapeHtml(r.title)}</b></p>` : ""}<p>${escapeHtml(r.body)}</p>
-          <small style="color:#aaa">${new Date(r.createdAt).toLocaleDateString()}</small>
+          <small class="u-muted">${new Date(r.createdAt).toLocaleDateString()}</small>
         </div>`).join("")
-    : `<p class="cart-empty" style="padding:12px 0">No reviews yet. Be the first to share your thoughts.</p>`;
+    : `<p class="cart-empty u-pad-12y">No reviews yet. Be the first to share your thoughts.</p>`;
   if (!formArea) return;
   if (!currentUser) {
     formArea.innerHTML = `<button class="ghost-btn" id="review-signin">Sign in to write a review</button>`;
@@ -782,8 +894,9 @@ async function openProfile() {
   let data = null;
   let rewards = { points: 0, rewards: [], redeemed: [] };
   let addresses = [];
+  let twoFactor = null;
   if (useApi) {
-    try { [data, rewards, addresses] = await Promise.all([api("/profile"), api("/rewards"), api("/addresses").then((r) => r.addresses)]); }
+    try { [data, rewards, addresses, twoFactor] = await Promise.all([api("/profile"), api("/rewards"), api("/addresses").then((r) => r.addresses), api("/auth/2fa")]); }
     catch (error) {
       if (!apiFailed(error, { quiet: true })) {
         body.innerHTML = `<p class="cart-empty">${escapeHtml(error.message)}</p>`;
@@ -823,6 +936,7 @@ async function openProfile() {
       <button type="submit" class="cart-btn">Update password</button>
       <small>Other devices signed in to this account will be signed out.</small>
     </form>
+    ${twoFactor ? twoFactorSection(twoFactor) : ""}
     <div class="checkout-section"><h4>Loyalty points · ${rewards.points}</h4>
       <div class="rewards-grid">${rewards.rewards.map((r) => `<div class="reward-card"><strong>${r.label}</strong>${r.cost} points<br /><button class="mini-btn" data-redeem="${r.id}">Redeem</button></div>`).join("") || `<p class="cart-empty">No rewards available.</p>`}</div>
       ${myCodes.length ? `<p class="reward-codes">Your coupons (one use each): ${myCodes.map((r) => `<code>${escapeHtml(r.code)}</code> ${escapeHtml(r.label)}`).join(" · ")}</p>` : ""}
@@ -830,12 +944,76 @@ async function openProfile() {
     <div class="checkout-section"><h4>Saved addresses</h4>
       <div class="address-grid">${addresses.length
         ? addresses.map((a) => `<div class="address-card">${a.isDefault ? "<b>Default</b>" : ""}<strong>${escapeHtml(a.name)}</strong> · ${escapeHtml(a.phone)}<small>${escapeHtml(a.line1)}</small><small>${escapeHtml(a.city)} ${escapeHtml(a.region)} ${escapeHtml(a.postal)}</small></div>`).join("")
-        : `<p class="cart-empty" style="padding:10px">No addresses saved yet.</p>`}</div>
-      <button class="ghost-btn" id="profile-add-address" style="margin-top:8px">+ Add address</button>
+        : `<p class="cart-empty u-pad-10">No addresses saved yet.</p>`}</div>
+      <button class="ghost-btn u-mt-8" id="profile-add-address">+ Add address</button>
     </div>
     <div class="profile-reviews"><h4>Recent reviews</h4>${data.reviews.length
-      ? data.reviews.slice(0, 3).map((r) => `<div class="review-item"><strong>Product #${Number(r.productId)}</strong><span class="review-stars" style="float:right">${stars(Number(r.rating))}</span><p>${escapeHtml(r.body)}</p></div>`).join("")
-      : `<p class="cart-empty" style="padding:10px 0">No reviews yet.</p>`}</div>`;
+      ? data.reviews.slice(0, 3).map((r) => `<div class="review-item"><strong>Product #${Number(r.productId)}</strong><span class="review-stars u-right">${stars(Number(r.rating))}</span><p>${escapeHtml(r.body)}</p></div>`).join("")
+      : `<p class="cart-empty u-pad-10y">No reviews yet.</p>`}</div>`;
+}
+
+/* ---------------- two-factor sign-in (My Account) ---------------- */
+
+function twoFactorSection(state) {
+  const status = state.enabled
+    ? `<p>On. You'll be asked for a code from your authenticator app when you sign in. Backup codes left: <b>${Number(state.backupCodesLeft)}</b>.</p>
+       <button class="ghost-btn" data-twofa="disable">Turn off</button>`
+    : `<p>${state.requiredForAdmin ? "<b>Required for the admin dashboard.</b> " : ""}Add a second step to sign-in: a 6-digit code from an authenticator app on your phone (Google Authenticator, Microsoft Authenticator, 1Password…).</p>
+       <button class="cart-btn" data-twofa="setup">Set up two-factor sign-in</button>`;
+  return `<div class="checkout-section twofa" id="twofa-section"><h4>Two-factor sign-in</h4>${status}<div id="twofa-panel"></div></div>`;
+}
+
+// "ABCD EFGH ..." is easier to type into a phone than one long run of letters.
+const groupKey = (secret) => secret.replace(/(.{4})/g, "$1 ").trim();
+
+async function startTwoFactorSetup() {
+  const panel = $("#twofa-panel");
+  try {
+    const { secret, otpauthUri } = await api("/auth/2fa/setup", { method: "POST" });
+    const startButton = $('[data-twofa="setup"]');
+    if (startButton) startButton.hidden = true;
+    panel.innerHTML = `
+      <form class="password-form" id="twofa-enable-form">
+        <p>1. In your authenticator app, add an account and type this key (or <a href="${escapeHtml(otpauthUri)}">open it in the app</a> on this phone):</p>
+        <code class="twofa-key">${escapeHtml(groupKey(secret))}</code>
+        <p>2. Enter the 6-digit code the app shows:</p>
+        <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" placeholder="123456" required />
+        <p class="auth-error" id="twofa-error"></p>
+        <button type="submit" class="cart-btn">Turn on</button>
+      </form>`;
+    panel.querySelector("input").focus();
+  } catch (error) { toast(error.message); }
+}
+
+function showDisableForm() {
+  $("#twofa-panel").innerHTML = `
+    <form class="password-form" id="twofa-disable-form">
+      <input type="password" name="password" placeholder="Your password" autocomplete="current-password" required />
+      <input name="code" placeholder="Code from the app, or a backup code" autocomplete="one-time-code" required />
+      <p class="auth-error" id="twofa-error"></p>
+      <button type="submit" class="ghost-btn">Turn off two-factor sign-in</button>
+    </form>`;
+  $("#twofa-panel input").focus();
+}
+
+async function submitTwoFactorForm(form) {
+  const error = $("#twofa-error");
+  error.textContent = "";
+  try {
+    if (form.id === "twofa-enable-form") {
+      const { backupCodes } = await api("/auth/2fa/enable", { method: "POST", body: JSON.stringify({ code: form.code.value }) });
+      $("#twofa-panel").innerHTML = `
+        <div class="twofa-codes">
+          <p><b>Two-factor sign-in is on.</b> Save these backup codes somewhere safe, like a password manager. Each one works once if you lose your phone. They won't be shown again.</p>
+          <ul>${backupCodes.map((code) => `<li><code>${escapeHtml(code)}</code></li>`).join("")}</ul>
+          <button class="cart-btn" data-twofa="done">I've saved them</button>
+        </div>`;
+    } else {
+      await api("/auth/2fa/disable", { method: "POST", body: JSON.stringify({ password: form.password.value, code: form.code.value }) });
+      toast("Two-factor sign-in is off");
+      openProfile();
+    }
+  } catch (err) { error.textContent = err.message; }
 }
 
 function closeProfile() {
@@ -880,12 +1058,12 @@ function openCompareModal() {
   const row = (label, fn) => `<tr><td>${label}</td>${items.map((p) => `<td>${fn(p)}</td>`).join("")}</tr>`;
   body.innerHTML = `<table class="compare-table"><thead><tr><th></th>${items.map((p) => `<th>${escapeHtml(p.name)}</th>`).join("")}</tr></thead><tbody>
     ${row("Image", (p) => `<img src="${escapeHtml(p.img)}" alt="${escapeHtml(p.name)}" />`)}
-    ${row("Price", (p) => `<strong style="color:var(--red)">${money(p.price)}</strong>`)}
+    ${row("Price", (p) => `<strong class="u-red">${money(p.price)}</strong>`)}
     ${row("Rating", (p) => (p.rating ? `${stars(Math.round(p.rating))} ${p.rating} (${p.reviewCount})` : "—"))}
     ${row("Brand", (p) => escapeHtml(p.brand || "—"))}
     ${row("Country", (p) => escapeHtml(p.origin || "—"))}
     ${row("Stock", (p) => Number(p.stock ?? 0))}
-    ${row("Colours", (p) => (p.colors || []).map((c) => `<span class="color-dot" style="display:inline-block;background:${safeColor(c)}"></span>`).join(" "))}
+    ${row("Colours", (p) => (p.colors || []).map((c) => `<span class="color-dot u-inline" data-swatch="${escapeHtml(safeColor(c))}"></span>`).join(" "))}
     ${row("Action", (p) => `<button class="cart-btn" data-id="${p.id}">Add to Cart</button>`)}
   </tbody></table>`;
   setCompareOpen(true);
@@ -932,7 +1110,7 @@ async function loadCheckout() {
     <div class="checkout-section"><h4>1. Delivery address</h4>
       <div class="address-grid">${addresses.length
         ? addresses.map((a) => `<div class="address-card ${a.id === checkoutState.addressId ? "selected" : ""}" data-address="${Number(a.id)}">${a.isDefault ? "<b>Default</b>" : ""}<strong>${escapeHtml(a.name)}</strong> · ${escapeHtml(a.phone)}<small>${escapeHtml(a.line1)}${a.line2 ? ", " + escapeHtml(a.line2) : ""}</small><small>${escapeHtml(a.city)} ${escapeHtml(a.region)} ${escapeHtml(a.postal)}</small></div>`).join("")
-        : `<p class="cart-empty" style="padding:10px">No saved addresses yet — add one below.</p>`}</div>
+        : `<p class="cart-empty u-pad-10">No saved addresses yet — add one below.</p>`}</div>
       <button class="ghost-btn" id="address-add-toggle">+ Add a new address</button>
       <form class="address-form" id="address-form" hidden>
         <input name="name" placeholder="Full name" required /><input name="phone" placeholder="Phone" required />
@@ -998,13 +1176,19 @@ async function loadAdmin() {
   let data;
   const endpoint = adminTab === "overview" ? "stats" : adminTab;
   try { data = await api(`/admin/${endpoint}`); }
-  catch (error) { content.innerHTML = `<p class="cart-empty">${escapeHtml(error.message)}</p>`; return; }
+  catch (error) {
+    content.innerHTML = `<p class="cart-empty">${escapeHtml(error.message)}</p>`;
+    if (error.code === "two_factor_required") {
+      content.insertAdjacentHTML("beforeend", `<button class="cart-btn" id="admin-open-account">Open My Account</button>`);
+    }
+    return;
+  }
 
   if (adminTab === "overview") {
     const cards = [["Users", data.users], ["Orders", data.orders], ["Revenue", money(data.revenue)], ["Products", data.products]];
     content.innerHTML = `
       <div class="admin-grid">${cards.map(([label, value]) => `<div class="admin-card"><b>${value}</b><span>${label}</span></div>`).join("")}</div>
-      <div class="admin-grid" style="margin-top:12px"><div class="admin-card"><b>${data.lowStock}</b><span>Low stock items</span></div><div class="admin-card"><b>${data.reviews}</b><span>Reviews</span></div><div class="admin-card"><b>${data.avgRating || "—"}</b><span>Average rating</span></div></div>
+      <div class="admin-grid u-mt-12"><div class="admin-card"><b>${data.lowStock}</b><span>Low stock items</span></div><div class="admin-card"><b>${data.reviews}</b><span>Reviews</span></div><div class="admin-card"><b>${data.avgRating || "—"}</b><span>Average rating</span></div></div>
       <div class="admin-panel"><h3>Recent orders</h3><table class="admin-table"><thead><tr><th>Order</th><th>Customer</th><th>Items</th><th>Total</th><th>Status</th></tr></thead><tbody>${data.recentOrders.map((o) => `<tr><td>${escapeHtml(o.id)}</td><td>${escapeHtml(o.ownerName)}</td><td>${o.items.reduce((s, i) => s + Number(i.quantity), 0)}</td><td>${money(o.total)}</td><td>${escapeHtml(o.status)}</td></tr>`).join("") || `<tr><td colspan="5">No orders yet</td></tr>`}</tbody></table></div>
       <div class="admin-panel"><h3>Top rated products</h3><table class="admin-table"><thead><tr><th>Product</th><th>Rating</th><th>Reviews</th><th>Stock</th></tr></thead><tbody>${data.topProducts.map((p) => `<tr><td>${escapeHtml(p.name)}</td><td>${Number(p.rating)} ★</td><td>${Number(p.reviewCount)}</td><td>${Number(p.stock)}</td></tr>`).join("") || `<tr><td colspan="4">No reviews yet</td></tr>`}</tbody></table></div>`;
   }
@@ -1021,7 +1205,7 @@ async function loadAdmin() {
         </form>
       </div>
       <div class="admin-panel"><h3>All products (${data.products.length})</h3><table class="admin-table"><thead><tr><th></th><th>Name</th><th>Price</th><th>Stock</th><th>Rating</th><th>Actions</th></tr></thead><tbody>
-        ${data.products.map((p) => `<tr><td><img src="${escapeHtml(p.img)}" alt="" /></td><td>${escapeHtml(p.name)}<br /><small>${escapeHtml(p.brand)} · ${escapeHtml(p.origin)}</small></td><td>${money(p.price)}</td><td><input type="number" min="0" max="1000000" step="1" style="width:62px" value="${Number(p.stock)}" data-stock="${Number(p.id)}" /></td><td>${p.rating ? Number(p.rating) : "—"} (${Number(p.reviewCount)})</td><td><button class="mini-btn" data-save="${Number(p.id)}">Save</button></td></tr>`).join("")}
+        ${data.products.map((p) => `<tr><td><img src="${escapeHtml(p.img)}" alt="" /></td><td>${escapeHtml(p.name)}<br /><small>${escapeHtml(p.brand)} · ${escapeHtml(p.origin)}</small></td><td>${money(p.price)}</td><td><input type="number" min="0" max="1000000" step="1" class="u-w-62" value="${Number(p.stock)}" data-stock="${Number(p.id)}" /></td><td>${p.rating ? Number(p.rating) : "—"} (${Number(p.reviewCount)})</td><td><button class="mini-btn" data-save="${Number(p.id)}">Save</button></td></tr>`).join("")}
       </tbody></table></div>`;
   }
 
@@ -1117,7 +1301,7 @@ async function openDetail(id) {
         From: <b>${escapeHtml(product.origin || "China")}</b><br />
         Category: <b>${escapeHtml(product.tag || "General")}</b><br />
         In stock: <b>${product.stock ?? "Available"}</b></p>
-      <div class="color-dots">${(product.colors || []).map((c) => `<span class="color-dot" style="background:${safeColor(c)}" title="${escapeHtml(safeColor(c))}"></span>`).join("")}</div>
+      <div class="color-dots">${(product.colors || []).map((c) => `<span class="color-dot" data-swatch="${escapeHtml(safeColor(c))}" title="${escapeHtml(safeColor(c))}"></span>`).join("")}</div>
       <p class="detail-desc">${escapeHtml(product.description || "A quality pick from Tmall.")}</p>
       <div class="detail-actions">
         <button class="cart-btn" data-id="${product.id}">Add to Cart</button>
@@ -1126,7 +1310,7 @@ async function openDetail(id) {
     </div>
     <div class="reviews-section" id="reviews-section">
       <h4>Ratings & Reviews</h4>
-      <div id="reviews-list"><p class="cart-empty" style="padding:12px 0">Loading reviews…</p></div>
+      <div id="reviews-list"><p class="cart-empty u-pad-12y">Loading reviews…</p></div>
       <div id="review-form-area"></div>
     </div>`;
   $("#detail-overlay")?.classList.add("open");
@@ -1209,7 +1393,7 @@ async function handleVisualFile(file) {
     visual.palette = features.palette;
     const preview = $("#visual-preview");
     if (preview) {
-      preview.innerHTML = `<img src="${features.dataUrl}" alt="Your upload" /><div><strong>Photo ready</strong><p>Colours spotted: ${features.palette.map((c) => `<span class="color-dot" style="display:inline-block;background:${safeColor(c)}"></span>`).join(" ")} ${features.palette.map(escapeHtml).join(" · ")}</p></div>`;
+      preview.innerHTML = `<img src="${features.dataUrl}" alt="Your upload" /><div><strong>Photo ready</strong><p>Colours spotted: ${features.palette.map((c) => `<span class="color-dot u-inline" data-swatch="${escapeHtml(safeColor(c))}"></span>`).join(" ")} ${features.palette.map(escapeHtml).join(" · ")}</p></div>`;
       preview.classList.add("show");
     }
     const category = $("#visual-category")?.value || "";
@@ -1240,7 +1424,7 @@ function renderVisualMatches(matches) {
   const results = $("#visual-results");
   if (!results) return;
   results.innerHTML = matches.length
-    ? `<p class="cart-empty" style="padding:6px 0;text-align:left">Top ${matches.length} closest matches — tap a card for details.</p>` +
+    ? `<p class="cart-empty u-pad-6y u-left">Top ${matches.length} closest matches — tap a card for details.</p>` +
       `<div class="visual-grid">${matches.map((p) => `
         <div class="match-card" data-id="${p.id}">
           <span class="match-badge">${p.score}% match</span>
@@ -1379,6 +1563,13 @@ document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("cl
 // An error from the last attempt is out of date as soon as the visitor edits the form.
 $("#auth-form")?.addEventListener("input", () => { const error = $("#auth-error"); if (error) error.textContent = ""; });
 $("#auth-form")?.addEventListener("submit", submitAuth);
+$("#auth-step")?.addEventListener("submit", submitAuthStep);
+$("#auth-step-back")?.addEventListener("click", () => { hideAuthStep(); setAuthMode("login"); focusFirstAuthField(); });
+$("#auth-forgot")?.addEventListener("click", () => {
+  const typed = $("#auth-email").value.trim();
+  showAuthStep("forgot");
+  $("#auth-step-input").value = typed;
+});
 $("#auth-close")?.addEventListener("click", closeAuth);
 $("#auth-overlay")?.addEventListener("click", closeAuth);
 
@@ -1392,6 +1583,11 @@ $("#wishlist-body")?.addEventListener("click", (event) => {
 });
 $("#profile-close")?.addEventListener("click", closeProfile);
 $("#profile-body")?.addEventListener("submit", async (event) => {
+  if (event.target.id === "twofa-enable-form" || event.target.id === "twofa-disable-form") {
+    event.preventDefault();
+    await submitTwoFactorForm(event.target);
+    return;
+  }
   if (event.target.id !== "password-form") return;
   event.preventDefault();
   const form = event.target;
@@ -1411,6 +1607,10 @@ $("#profile-body")?.addEventListener("submit", async (event) => {
 $("#profile-overlay")?.addEventListener("click", closeProfile);
 $("#profile-body")?.addEventListener("click", async (event) => {
   if (event.target.closest("#profile-signin")) { closeProfile(); openAuth("login"); return; }
+  const twofa = event.target.closest("[data-twofa]")?.dataset.twofa;
+  if (twofa === "setup") { startTwoFactorSetup(); return; }
+  if (twofa === "disable") { showDisableForm(); return; }
+  if (twofa === "done") { openProfile(); return; }
   const redeem = event.target.closest("[data-redeem]");
   if (redeem) {
     try {
@@ -1592,6 +1792,7 @@ $("#admin-content")?.addEventListener("submit", async (event) => {
   } catch (error) { toast(error.message); }
 });
 $("#admin-content")?.addEventListener("click", async (event) => {
+  if (event.target.closest("#admin-open-account")) { setAdminOpen(false); openProfile(); return; }
   const save = event.target.closest("[data-save]");
   if (save) {
     const id = Number(save.dataset.save);
@@ -1641,9 +1842,24 @@ document.addEventListener("keydown", (e) => {
 
 /* ---------------- init ---------------- */
 
+// A password reset link looks like /src/index.html#reset=TOKEN. Take the token out of the
+// address bar straight away, so it isn't left in history or shown over someone's shoulder.
+function openResetFromLink() {
+  const match = window.location.hash.match(/^#reset=([A-Za-z0-9_-]{20,})$/);
+  if (!match) return;
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  openAuth("login");
+  showAuthStep("reset", { token: match[1] });
+}
+
+// Pasting the link into a tab where the shop is already open changes only the #part, which
+// doesn't reload the page, so listen for that too.
+window.addEventListener("hashchange", openResetFromLink);
+
 (async function init() {
   await loadCatalog();
   await loadUser();
+  openResetFromLink();
   await Promise.all([loadWishlistIds(), loadCart()]);
   renderHome(products);
   loadRecent();

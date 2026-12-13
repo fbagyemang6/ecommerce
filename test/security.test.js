@@ -136,3 +136,38 @@ test('security log chain: any edit, removal or reordering is detected', () => {
   const forged = build().reduce((log, e) => [...log, security.sealEvent(log, { at: e.at, type: e.type }, security.auditKey(randomBytes(32)))], []);
   assert.equal(security.verifyEventChain(forged, key).intact, false);
 });
+
+test('authenticator codes match the RFC 6238 test vectors, allow 30 s of drift, and refuse replays', () => {
+  const secret = security.base32Encode(Buffer.from('12345678901234567890'));
+  assert.equal(security.totpCode(secret, Math.floor(59 / 30)), '287082');
+  assert.equal(security.totpCode(secret, Math.floor(1111111109 / 30)), '081804');
+  assert.equal(security.totpCode(secret, Math.floor(2000000000 / 30)), '279037');
+  const now = 1_700_000_000_000;
+  const step = security.totpCounter(now);
+  const code = security.totpCode(secret, step - 1);
+  assert.equal(security.verifyTotp(secret, code, { now }), step - 1, '30 s old code refused');
+  assert.equal(security.verifyTotp(secret, code, { now, lastCounter: step - 1 }), null, 'replay accepted');
+  assert.equal(security.verifyTotp(secret, security.totpCode(secret, step - 2), { now }), null, '60 s old code accepted');
+  assert.equal(security.verifyTotp(secret, 'abcdef', { now }), null);
+  assert.match(security.otpauthUri(secret, 'ama@example.com', 'Tmall Demo'), /^otpauth:\/\/totp\/Tmall%20Demo%3Aama%40example\.com\?secret=[A-Z2-7]+&issuer=Tmall\+Demo/);
+});
+
+test('backup codes are random, readable, and compared ignoring case and dashes', () => {
+  const codes = security.newBackupCodes();
+  assert.equal(new Set(codes).size, 10);
+  codes.forEach((code) => assert.match(code, /^[a-hjkmnp-z2-9]{5}-[a-hjkmnp-z2-9]{5}$/));
+  assert.equal(security.normalizeBackupCode(' K7M2X-9QAHD '), 'k7m2x9qahd');
+});
+
+test('uploaded files: encrypted with the name bound in, readable with the previous key', () => {
+  const oldKey = security.uploadKey(randomBytes(32));
+  const newKey = security.uploadKey(randomBytes(32));
+  const sealed = security.encryptFile(Buffer.from('photo bytes'), oldKey, 'a-0123456789ab.png');
+  assert.equal(security.isEncryptedFile(sealed), true);
+  assert.equal(security.isEncryptedFile(Buffer.from('\x89PNG plain file contents here, long enough')), false);
+  const opened = security.decryptFile(sealed, [newKey, oldKey], 'a-0123456789ab.png');
+  assert.equal(opened.plain.toString(), 'photo bytes');
+  assert.equal(opened.key, oldKey);
+  assert.throws(() => security.decryptFile(sealed, [newKey, oldKey], 'b-0123456789ab.png'));
+  assert.throws(() => security.decryptFile(sealed, [newKey], 'a-0123456789ab.png'), /No key/);
+});

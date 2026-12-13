@@ -52,6 +52,13 @@ Run the tests with `npm test` (Node's built-in test runner, no install needed).
 | `POST` | `/api/auth/login` | `{ email, password }` |
 | `POST` | `/api/auth/logout` | End session |
 | `POST` | `/api/auth/password` | `{ currentPassword, newPassword }`; signs out other devices |
+| `POST` | `/api/auth/forgot` | `{ email }`: sends a reset link (same answer whether or not the account exists) |
+| `POST` | `/api/auth/reset` | `{ token, newPassword }` from the reset link; signs out every device |
+| `GET` | `/api/auth/2fa` | Two-factor status: `enabled`, `backupCodesLeft` |
+| `POST` | `/api/auth/2fa/setup` | New authenticator key (`secret`, `otpauthUri`), not active until confirmed |
+| `POST` | `/api/auth/2fa/enable` | `{ code }` from the app: turns it on, returns 10 backup codes once |
+| `POST` | `/api/auth/2fa/disable` | `{ password, code }` |
+| `POST` | `/api/auth/2fa/verify` | `{ challenge, code }`: second sign-in step when login answers `twoFactorRequired` |
 | `GET` | `/api/auth` | Current user (or null) |
 | `GET` | `/api/cart` | Cart with `items`, `count`, `subtotal` |
 | `POST` | `/api/cart` | Add `{ id, quantity? }` |
@@ -104,8 +111,10 @@ Changes are saved within 1.5 seconds, in the background, and always on shutdown 
 - **Passwords** are hashed with scrypt (N=2^14, r=8, p=5, as recommended by OWASP) off the main thread. Hashes from older versions keep working and are upgraded automatically at the next sign-in.
 - **New passwords** need 8+ characters and are refused if they are among the most common passwords, too repetitive, or contain the account's name or email (NIST SP 800-63B). Existing accounts are not affected until they change their password.
 - **Sessions**: the cookie holds a 256-bit random token; `store.json` keeps only its SHA-256, so a copy of the file can't be used to sign in. A session ends 7 days after sign-in or after 3 days without a visit. Changing the password signs out every other device.
+- **Two-factor sign-in** (My Account): codes from an authenticator app (TOTP, RFC 6238, 30-second codes with 30 s of clock drift allowed), plus 10 one-use backup codes stored hashed with scrypt. A code can't be used twice. Wrong codes count toward the sign-in lockout, and each sign-in allows 5 tries before the password is needed again. **Admins must turn it on, and sign in with it, before the dashboard opens** (`ADMIN_2FA=off` turns this off for local experiments).
+- **Forgot password**: the reset link works once, for 15 minutes; only its SHA-256 is stored. The answer is the same whether or not an account exists, and each address gets at most 3 links an hour. Resetting signs out every device and doesn't skip two-factor sign-in. The token travels after `#` in the link, so it never reaches server logs or other sites in the Referer header. Set `PUBLIC_URL` (e.g. `https://shop.example.com`) for the links' address: it is never taken from the request, which an attacker could forge. **No email service is set up**: links are printed in the server console. Connect your provider in `deliverResetLink()` in `server.js` before going live.
 - **Security log**: sign-ins, failed and blocked attempts, password changes and admin changes (order status, stock, products) are recorded with time and IP, never passwords. Each entry carries an HMAC over the one before it, so editing, deleting or reordering entries is detected (`intact: false` in `/api/admin/security-events`). With `STORE_ENCRYPTION_KEY` set, the HMAC key is derived from it (HKDF), so the log can't be re-forged without the key. The newest 2,000 entries are kept.
-- **Headers**: a strict Content-Security-Policy, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY`, and over HTTPS `Strict-Transport-Security` for one year.
+- **Headers**: a strict Content-Security-Policy (no inline scripts or styles), `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY`, and over HTTPS `Strict-Transport-Security` for one year.
 - **Sign-in throttling**: 5 free attempts, then waits of 2 s, 4 s, 8 s … up to 15 minutes (per email+IP and per IP).
 - **Limits per network (IP address)**: 5 new accounts per hour and 20 photo searches per 10 minutes, answered with `429` and `Retry-After` when exceeded. These counters and sign-in locks are saved with the data, so restarting the server does not reset them. Behind one reverse proxy (Nginx, Render…), start with `TRUST_PROXY=1` so the visitor's address and HTTPS are read from `X-Forwarded-For` / `X-Forwarded-Proto`. Without it those headers are ignored, because anyone could fake them.
 - **Uploads** must really be PNG, JPG or WebP images (their first bytes are checked), under 2 MB.
@@ -117,6 +126,6 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 STORE_ENCRYPTION_KEY='<that key>' npm start
 ```
 
-The server refuses to start (with a clear message) if the file is encrypted and the key is missing or wrong. Uploaded images are not encrypted.
+The server refuses to start (with a clear message) if the file is encrypted and the key is missing or wrong. With a key set, uploaded photos are encrypted too (AES-256-GCM, each file bound to its name), including ones saved before the key was set; they are decrypted only when shown.
 
 **Rotating the key**: start once with the new key in `STORE_ENCRYPTION_KEY` and the old one in `STORE_ENCRYPTION_KEY_PREVIOUS`. The file is re-encrypted with the new key at startup; after that, remove the old key.

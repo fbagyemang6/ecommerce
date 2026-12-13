@@ -392,7 +392,7 @@
 		<div class="auth-modal" id="auth-modal">
 			<button class="modal-x" id="auth-close">×</button>
 			<h3 id="auth-heading">Welcome to Tmall</h3>
-			<div class="auth-tabs">
+			<div class="auth-tabs" id="auth-tabs">
 				<button class="auth-tab active" data-mode="login">Sign In</button
 				><button class="auth-tab" data-mode="register">Create Account</button>
 			</div>
@@ -430,6 +430,18 @@
 				</label>
 				<p class="auth-error" id="auth-error"></p>
 				<button type="submit" id="auth-submit">Sign In</button>
+				<button type="button" class="link-btn" id="auth-forgot">Forgot password?</button>
+			</form>
+			<!-- Second steps: authenticator code, forgot password, choose a new password -->
+			<form id="auth-step" class="auth-step" hidden>
+				<p class="auth-step-text" id="auth-step-text"></p>
+				<label class="auth-field">
+					<span id="auth-step-label"></span>
+					<input id="auth-step-input" required />
+				</label>
+				<p class="auth-error" id="auth-step-error"></p>
+				<button type="submit" id="auth-step-submit"></button>
+				<button type="button" class="link-btn" id="auth-step-back">Back to sign in</button>
 			</form>
 			<p class="auth-hint">
 				An account keeps your cart and orders safe across visits.
